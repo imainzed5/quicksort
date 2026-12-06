@@ -93,4 +93,4 @@ QuickFiles is at an early stage (version 0.1.0).
 
 ## License
 
-No license has been chosen yet, so all rights are reserved for now.
+Released under the [MIT License](LICENSE).
