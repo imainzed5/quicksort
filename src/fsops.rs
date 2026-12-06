@@ -153,7 +153,7 @@ pub fn spawn_home_scan(
 }
 
 fn recent_dirs_file() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("QuickFiles").join("recent.txt"))
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("QuickSort").join("recent.txt"))
 }
 
 /// Folders visited in earlier sessions, most recent first.

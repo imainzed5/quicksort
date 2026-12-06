@@ -5,7 +5,7 @@ use std::sync::mpsc;
 struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("quickfiles-test-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("quicksort-test-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         Self(dir)
@@ -61,7 +61,7 @@ fn listing_streams_every_entry_with_metadata() {
 #[test]
 fn listing_missing_folder_reports_error() {
     let (tx, rx) = mpsc::channel();
-    let missing = std::env::temp_dir().join("quickfiles-test-does-not-exist");
+    let missing = std::env::temp_dir().join("quicksort-test-does-not-exist");
     spawn_load(missing, 1, Arc::new(AtomicU64::new(1)), tx, egui::Context::default());
     let Ok(Msg::Done(1, Some(_))) = rx.recv_timeout(Duration::from_secs(10)) else { panic!("expected error") };
 }
@@ -107,7 +107,7 @@ fn recent_scan_skips_hidden_and_sorts_newest_first() {
 #[test]
 fn delete_goes_to_recycle_bin() {
     let t = TempDir::new("trash");
-    let file = t.0.join("quickfiles-delete-test.txt");
+    let file = t.0.join("quicksort-delete-test.txt");
     fs::write(&file, "bye").unwrap();
     let (tx, rx) = mpsc::channel();
     spawn_trash(vec![file.clone()], tx, egui::Context::default());

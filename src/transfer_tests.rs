@@ -5,7 +5,7 @@ use std::{sync::mpsc, time::Duration};
 struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("quickfiles-xfer-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("quicksort-xfer-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         Self(dir)

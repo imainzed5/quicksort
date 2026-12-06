@@ -328,7 +328,7 @@ mod tests {
     use super::*;
 
     fn temp_file(name: &str, bytes: &[u8]) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("quickfiles-shell-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("quicksort-shell-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
         std::fs::write(&path, bytes).unwrap();
@@ -374,6 +374,6 @@ mod tests {
     #[test]
     fn missing_file_gives_no_image() {
         let _com = ComInit::new();
-        assert!(load_image(Path::new(r"C:\quickfiles-no-such-file.xyz"), 32, true).is_none());
+        assert!(load_image(Path::new(r"C:\quicksort-no-such-file.xyz"), 32, true).is_none());
     }
 }

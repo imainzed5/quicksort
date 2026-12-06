@@ -1,4 +1,4 @@
-// QuickFiles: a small, fast file manager.
+// QuickSort: a small, fast file manager.
 //
 // Design rule: the UI thread never touches the disk for anything that can
 // block. Folder listings, drive detection, copy/move/delete all run on
@@ -34,11 +34,11 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 700.0])
             .with_min_inner_size([600.0, 300.0])
-            .with_title("QuickFiles"),
+            .with_title("QuickSort"),
         ..Default::default()
     };
     eframe::run_native(
-        "QuickFiles",
+        "QuickSort",
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )

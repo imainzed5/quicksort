@@ -1,8 +1,8 @@
-# QuickFiles
+# QuickSort
 
 A fast, lightweight file manager for Windows, written in Rust.
 
-QuickFiles exists because Windows Explorer gets slow and stops responding. Its one hard rule: **the window never waits on the disk.** Every folder listing, search, copy, thumbnail and network lookup runs on a background thread, so the interface stays responsive even when a drive or a network share does not.
+QuickSort exists because Windows Explorer gets slow and stops responding. Its one hard rule: **the window never waits on the disk.** Every folder listing, search, copy, thumbnail and network lookup runs on a background thread, so the interface stays responsive even when a drive or a network share does not.
 
 ## Features
 
@@ -12,7 +12,7 @@ QuickFiles exists because Windows Explorer gets slow and stops responding. Its o
 - **File operations** — copy, cut, paste, rename, new folder, delete to the Recycle Bin.
 - **Safe pasting** — a name clash stops and asks (Keep both / Replace / Skip / Cancel) before anything is touched.
 - **Progress and cancel** — large copies show a progress bar and can be cancelled.
-- **Windows clipboard** — copy in QuickFiles and paste in Explorer, or the other way round.
+- **Windows clipboard** — copy in QuickSort and paste in Explorer, or the other way round.
 - **Drag and drop** — inside the app and to or from other windows.
 - **Search** — filter the current folder as you type, or press Enter to search its subfolders.
 - **Windows right-click menu on demand** — "More options…" opens the full shell menu (7-Zip, Send to, and so on) on its own thread, so slow shell add-ons cannot freeze the app. Properties and Open with are built in.
@@ -22,12 +22,12 @@ QuickFiles exists because Windows Explorer gets slow and stops responding. Its o
 
 ## Install
 
-There is no installer yet. Build it (see below), then put `quickfiles.exe` anywhere you like and pin it to the Start Menu or taskbar. It is a single self-contained executable.
+There is no installer yet. Build it (see below), then put `quicksort.exe` anywhere you like and pin it to the Start Menu or taskbar. It is a single self-contained executable.
 
 You can also open a folder directly:
 
 ```powershell
-quickfiles.exe "C:\some\folder"
+quicksort.exe "C:\some\folder"
 ```
 
 ## Build
@@ -38,7 +38,7 @@ Requires [Rust](https://rustup.rs) 1.85 or newer (2024 edition) with the MSVC to
 cargo build --release
 ```
 
-The executable is written to `target\release\quickfiles.exe`.
+The executable is written to `target\release\quicksort.exe`.
 
 Run the unit tests with:
 
@@ -82,7 +82,7 @@ cargo test
 
 ## Status and known limits
 
-QuickFiles is at an early stage (version 0.1.0).
+QuickSort is at an early stage (version 0.1.0).
 
 - Windows only.
 - Keyboard handling, the clipboard, name-clash handling, subfolder search and auto-refresh are covered by automated tests against the running app. Drag and drop, the Windows shell menu and the copy progress panel have had little testing so far.
