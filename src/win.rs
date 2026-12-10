@@ -31,6 +31,7 @@ unsafe extern "system" {
     fn RegisterClipboardFormatW(name: *const u16) -> u32;
     fn GetAsyncKeyState(key: i32) -> i16;
     fn GetActiveWindow() -> HANDLE;
+    fn GetClipboardSequenceNumber() -> u32;
 }
 
 #[link(name = "kernel32")]
@@ -40,6 +41,12 @@ unsafe extern "system" {
     fn GlobalUnlock(mem: HANDLE) -> i32;
     fn GlobalFree(mem: HANDLE) -> HANDLE;
     fn GlobalSize(mem: HANDLE) -> usize;
+    fn GetLogicalDrives() -> u32;
+    fn GetDiskFreeSpaceExW(dir: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+    fn FindFirstChangeNotificationW(path: *const u16, subtree: i32, filter: u32) -> HANDLE;
+    fn FindNextChangeNotification(handle: HANDLE) -> i32;
+    fn FindCloseChangeNotification(handle: HANDLE) -> i32;
+    fn WaitForMultipleObjects(count: u32, handles: *const HANDLE, wait_all: i32, millis: u32) -> u32;
 }
 
 #[link(name = "shell32")]
@@ -75,18 +82,28 @@ pub fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
 /// Like `wide`, but marked so Windows accepts paths longer than 260
 /// characters. Only for the low-level file functions; the shell rejects it.
 pub fn wide_path(path: &Path) -> Vec<u16> {
+    const SLASH: u16 = b'/' as u16;
+    const BACK: u16 = b'\\' as u16;
+    const DOT: u16 = b'.' as u16;
     // The long-path form is taken literally by Windows: it must use
-    // backslashes and may not contain "." or ".." steps.
-    let text = path.as_os_str().to_string_lossy().replace('/', r"\");
-    let literal_ok = !text.split('\\').any(|part| part == "." || part == "..");
-    let long = if text.starts_with(r"\\?\") || !path.is_absolute() || !literal_ok {
-        text
-    } else if let Some(unc) = text.strip_prefix(r"\\") {
-        format!(r"\\?\UNC\{unc}")
+    // backslashes and may not contain "." or ".." steps. The name stays in
+    // the UTF-16 Windows gave us, so even an oddly encoded one is kept exact.
+    let units: Vec<u16> = path.as_os_str().encode_wide().map(|u| if u == SLASH { BACK } else { u }).collect();
+    let literal_ok = !units.split(|&u| u == BACK).any(|part| part == [DOT] || part == [DOT, DOT]);
+    let already_marked = units.starts_with(&[BACK, BACK, b'?' as u16, BACK]);
+    let mut out: Vec<u16> = Vec::with_capacity(units.len() + 9);
+    let mut rest = &units[..];
+    if already_marked || !path.is_absolute() || !literal_ok {
+        // Leave it exactly as it is.
+    } else if units.starts_with(&[BACK, BACK]) {
+        out.extend(r"\\?\UNC\".encode_utf16());
+        rest = &units[2..];
     } else {
-        format!(r"\\?\{text}")
-    };
-    wide(long)
+        out.extend(r"\\?\".encode_utf16());
+    }
+    out.extend(rest);
+    out.push(0);
+    out
 }
 
 /// Ctrl+V state straight from Windows: (Ctrl is involved, V is down now, V
@@ -193,6 +210,14 @@ pub fn clipboard_has_files() -> bool {
     unsafe { IsClipboardFormatAvailable(CF_HDROP) != 0 }
 }
 
+/// A number Windows bumps whenever the clipboard's contents change. Asking
+/// for it is instant, so it can be checked every frame to know when to look
+/// at the clipboard again.
+pub fn clipboard_sequence() -> u32 {
+    // SAFETY: plain query.
+    unsafe { GetClipboardSequenceNumber() }
+}
+
 /// Files on the clipboard (from us, Explorer or anything else), and whether
 /// they were cut rather than copied.
 pub fn clipboard_get_files() -> Option<(Vec<PathBuf>, bool)> {
@@ -238,7 +263,11 @@ pub fn clipboard_clear() {
     }
 }
 
-fn shell_verb(path: &Path, verb: &str) -> bool {
+/// Ask the shell to carry out `verb` on `path`: "properties" for the
+/// Windows Properties window, "openas" for the "Open with" chooser. These
+/// load other programs' shell add-ons, so call it from a worker thread (see
+/// `shell::spawn_verb`), never from the window's own.
+pub fn shell_verb(path: &Path, verb: &str) -> bool {
     const SEE_MASK_INVOKEIDLIST: u32 = 0xC;
     const SW_SHOWNORMAL: i32 = 1;
     let (verb_w, file_w) = (wide(verb), wide(path));
@@ -255,14 +284,69 @@ fn shell_verb(path: &Path, verb: &str) -> bool {
     }
 }
 
-/// The standard Windows Properties window for a file, folder or drive.
-pub fn show_properties(path: &Path) -> bool {
-    shell_verb(path, "properties")
+// ---- drives ---------------------------------------------------------------
+
+/// The drive letters that exist right now, as "C:\" paths. One instant call,
+/// instead of probing all 26 letters on the disk.
+pub fn logical_drives() -> Vec<PathBuf> {
+    // SAFETY: plain query returning one bit per letter.
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8).filter(|bit| mask & (1 << bit) != 0).map(|bit| PathBuf::from(format!("{}:\\", (b'A' + bit) as char))).collect()
 }
 
-/// The Windows "Open with" chooser.
-pub fn open_with(path: &Path) -> bool {
-    shell_verb(path, "openas")
+/// (total bytes, bytes free to this user) for the drive holding `path`.
+pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
+    let wide = wide(path);
+    let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+    // SAFETY: `wide` is NUL-terminated and the three out-pointers are valid.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
+    (ok != 0).then_some((total, avail))
+}
+
+// ---- change notifications -------------------------------------------------
+
+/// Windows tells us through this when anything in a folder changes: files
+/// added, removed, renamed, written to or resized. Closed again on drop.
+pub struct ChangeWatch(HANDLE);
+// SAFETY: a change-notification handle may be used from any thread.
+unsafe impl Send for ChangeWatch {}
+
+impl ChangeWatch {
+    pub fn new(folder: &Path) -> Option<Self> {
+        const NAMES: u32 = 0x1 | 0x2; // file names and folder names
+        const SIZE: u32 = 0x8;
+        const LAST_WRITE: u32 = 0x10;
+        let wide = wide(folder);
+        // SAFETY: valid NUL-terminated string; an invalid handle means failure.
+        let handle = unsafe { FindFirstChangeNotificationW(wide.as_ptr(), 0, NAMES | SIZE | LAST_WRITE) };
+        (!handle.is_null() && handle as isize != -1).then_some(Self(handle))
+    }
+
+    /// Start listening for the next change (call after each one reported).
+    pub fn rearm(&self) {
+        // SAFETY: the handle is open.
+        unsafe { FindNextChangeNotification(self.0) };
+    }
+}
+
+impl Drop for ChangeWatch {
+    fn drop(&mut self) {
+        // SAFETY: opened by FindFirstChangeNotificationW and closed only here.
+        unsafe { FindCloseChangeNotification(self.0) };
+    }
+}
+
+/// Wait up to `millis` for any of `watches` to report a change; returns the
+/// index of one that did.
+pub fn wait_for_change(watches: &[&ChangeWatch], millis: u32) -> Option<usize> {
+    if watches.is_empty() {
+        std::thread::sleep(std::time::Duration::from_millis(millis as u64));
+        return None;
+    }
+    let handles: Vec<HANDLE> = watches.iter().take(64).map(|w| w.0).collect();
+    // SAFETY: every handle is open for the length of the call.
+    let hit = unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, millis) };
+    ((hit as usize) < handles.len()).then_some(hit as usize)
 }
 
 // ---- network browsing ---------------------------------------------------
@@ -384,5 +468,33 @@ mod tests {
         // Not safe to mark: relative, or containing ".." steps.
         assert_eq!(text(wide_path(Path::new(r"a\b"))), r"a\b");
         assert_eq!(text(wide_path(Path::new(r"C:\a\..\b"))), r"C:\a\..\b");
+    }
+
+    #[test]
+    fn long_path_form_keeps_oddly_encoded_names_exact() {
+        // A lone surrogate is legal in a Windows file name but not in UTF-8.
+        let odd = std::ffi::OsString::from_wide(&[b'C' as u16, b':' as u16, b'\\' as u16, 0xD800, b'x' as u16]);
+        let wide = wide_path(Path::new(&odd));
+        assert_eq!(&wide[wide.len() - 3..], [0xD800, b'x' as u16, 0]);
+    }
+
+    #[test]
+    fn drives_and_space_are_reported() {
+        let drives = logical_drives();
+        assert!(!drives.is_empty());
+        assert!(drives.iter().any(|d| disk_space(d).is_some_and(|(total, free)| total > 0 && free <= total)));
+    }
+
+    #[test]
+    fn a_change_in_a_watched_folder_is_noticed() {
+        let dir = std::env::temp_dir().join(format!("quicksort-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let watch = ChangeWatch::new(&dir).expect("could not watch a temp folder");
+        assert_eq!(wait_for_change(&[&watch], 50), None, "nothing has changed yet");
+        std::fs::write(dir.join("new.txt"), "x").unwrap();
+        assert_eq!(wait_for_change(&[&watch], 5000), Some(0));
+        drop(watch);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
