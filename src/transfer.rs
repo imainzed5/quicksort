@@ -1,25 +1,38 @@
-// Copying and moving files: with live progress, a cancel switch, and a
+// Copying and moving files: with live progress, pause and cancel, and a
 // choice about what to do when a name already exists at the destination.
-// Like everything slow, it runs on a worker thread.
+//
+// Two rules keep it safe. A file that is being replaced is only swapped for
+// the new one once the new one is completely written, so a failed or
+// cancelled copy never costs the file that was there. And a copy that is
+// cancelled removes what it had created so far, leaving no half-copied
+// folders behind.
+//
+// Like everything slow, it runs on a worker thread: jobs wait in one queue
+// and run one after the other, so two big copies don't fight over the disk.
 
 use std::{
-    ffi::c_void,
+    ffi::{OsStr, c_void},
+    fmt::Display,
     fs, io,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
-        mpsc::Sender,
+        mpsc::{self, Sender},
     },
     thread,
+    time::Duration,
 };
 
 use eframe::egui;
 
-use crate::fsops::{Msg, unique_dest};
+use crate::{
+    fsops::{Msg, UndoOp, remove_file_force, taken, unique_dest},
+    util::human_size,
+};
 
 /// Shared between the worker (which updates it) and the UI (which draws it
-/// and may set `cancel`).
+/// and may set `cancel` or `paused`).
 #[derive(Default)]
 pub struct Progress {
     /// Bytes to copy in total; 0 while unknown (still counting, or a move
@@ -29,8 +42,38 @@ pub struct Progress {
     /// Top-level items finished so far.
     pub done_items: AtomicU64,
     pub cancel: AtomicBool,
+    pub paused: AtomicBool,
+    /// Set once the job has left the queue and begun.
+    pub started: AtomicBool,
     /// Name of the file being copied right now.
     pub current: Mutex<String>,
+    /// Tests only: cancel by itself once this many bytes are done (0 =
+    /// never), so that a cancel lands at an exact point every time.
+    #[cfg(test)]
+    pub cancel_at: AtomicU64,
+}
+
+impl Progress {
+    /// Sit out a pause. Returns true if the job has been cancelled.
+    pub fn wait_if_paused(&self) -> bool {
+        #[cfg(test)]
+        {
+            let at = self.cancel_at.load(Relaxed);
+            if at > 0 && self.done_bytes.load(Relaxed) >= at {
+                self.cancel.store(true, Relaxed);
+            }
+        }
+        while self.paused.load(Relaxed) && !self.cancel.load(Relaxed) {
+            thread::sleep(Duration::from_millis(40));
+        }
+        self.cancel.load(Relaxed)
+    }
+
+    pub fn set_current(&self, path: &Path) {
+        if let Ok(mut current) = self.current.lock() {
+            *current = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -51,10 +94,96 @@ pub struct PasteRequest {
     pub dest_dir: PathBuf,
     pub cut: bool,
     pub on_conflict: OnConflict,
+    /// Names the user answered for one by one, where that differs from
+    /// `on_conflict`.
+    pub per_item: Vec<(String, OnConflict)>,
 }
 
-fn cancelled() -> io::Error {
+impl PasteRequest {
+    pub fn new(sources: Vec<PathBuf>, dest_dir: PathBuf, cut: bool) -> Self {
+        Self { sources, dest_dir, cut, on_conflict: OnConflict::Ask, per_item: Vec::new() }
+    }
+
+    fn choice_for(&self, name: &OsStr) -> OnConflict {
+        let name = name.to_string_lossy();
+        self.per_item.iter().find(|(n, _)| *n == name).map_or(self.on_conflict, |(_, choice)| *choice)
+    }
+
+    fn may_replace(&self) -> bool {
+        self.on_conflict == OnConflict::Replace || self.per_item.iter().any(|(_, c)| *c == OnConflict::Replace)
+    }
+}
+
+/// One file or folder that could not be copied, and why.
+#[derive(Clone)]
+pub struct Failure {
+    pub path: PathBuf,
+    pub error: String,
+}
+
+/// What a finished job has to say for itself.
+pub struct Outcome {
+    /// For the status bar.
+    pub text: String,
+    /// Everything that went wrong, not just the first problem.
+    pub failures: Vec<Failure>,
+    /// The request to run to try the failed items again.
+    pub retry: Option<PasteRequest>,
+    /// How to take the job back, when that can be done cleanly.
+    pub undo: Option<UndoOp>,
+}
+
+impl Outcome {
+    pub fn message(text: impl Into<String>) -> Self {
+        Self { text: text.into(), failures: Vec::new(), retry: None, undo: None }
+    }
+}
+
+pub(crate) fn cancelled() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "cancelled")
+}
+
+/// The copy was cancelled part-way (as opposed to a file failing, which is
+/// noted and passed over).
+struct Cancelled;
+
+/// What one top-level item needs while it is being copied.
+struct Run<'a> {
+    progress: &'a Progress,
+    failures: Vec<Failure>,
+    /// Links to folders that were left out (see `copy_tree`).
+    skipped_links: usize,
+    /// Files and folders made for the item in hand, oldest first, so a
+    /// cancelled copy can take them away again.
+    created: Vec<PathBuf>,
+    /// The item in hand replaced or merged into something that was already
+    /// there, so undoing it would not give back what was there before.
+    replaced: bool,
+    /// Never use a rename to move: behave as if the destination were on
+    /// another drive. Lets the tests reach the copy-then-delete path.
+    no_rename: bool,
+}
+
+impl<'a> Run<'a> {
+    fn new(progress: &'a Progress, no_rename: bool) -> Self {
+        Self { progress, failures: Vec::new(), skipped_links: 0, created: Vec::new(), replaced: false, no_rename }
+    }
+
+    fn fail(&mut self, path: &Path, error: impl Display) {
+        self.failures.push(Failure { path: path.to_path_buf(), error: error.to_string() });
+    }
+
+    /// Remove what the item in hand has created, newest first. Folders only
+    /// go if they are empty, so nothing that was there before is touched.
+    fn roll_back(&mut self) {
+        for path in self.created.drain(..).rev() {
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                let _ = fs::remove_dir(&path);
+            } else {
+                let _ = remove_file_force(&path);
+            }
+        }
+    }
 }
 
 /// Total size of the files under `path`, not following links.
@@ -72,10 +201,10 @@ fn tree_size(path: &Path, progress: &Progress) -> u64 {
     }
 }
 
-/// Copy one file, reporting bytes as they are written and stopping part-way
-/// if `progress.cancel` is set. Windows does the copying itself here, so
-/// timestamps and attributes are preserved and a cancelled copy leaves no
-/// half-written file behind.
+/// Copy one file, reporting bytes as they are written, waiting while
+/// `progress.paused` is set and stopping part-way if `progress.cancel` is.
+/// Windows does the copying itself here, so timestamps and attributes are
+/// preserved and a cancelled copy leaves no half-written file behind.
 #[cfg(windows)]
 fn copy_file(src: &Path, dst: &Path, progress: &Progress) -> io::Result<()> {
     type Callback =
@@ -112,8 +241,9 @@ fn copy_file(src: &Path, dst: &Path, progress: &Progress) -> io::Result<()> {
         let now = transferred.max(0) as u64;
         state.progress.done_bytes.fetch_add(now.saturating_sub(state.seen), Relaxed);
         state.seen = now;
+        // A pause is simply waited out here, between two chunks.
         // 1 = PROGRESS_CANCEL, 0 = PROGRESS_CONTINUE
-        u32::from(state.progress.cancel.load(Relaxed))
+        u32::from(state.progress.wait_if_paused())
     }
 
     let (src_w, dst_w) = (crate::win::wide_path(src), crate::win::wide_path(dst));
@@ -147,132 +277,401 @@ fn copy_file(src: &Path, dst: &Path, progress: &Progress) -> io::Result<()> {
     Ok(())
 }
 
-fn copy_tree(src: &Path, dst: &Path, progress: &Progress) -> io::Result<()> {
-    if progress.cancel.load(Relaxed) {
-        return Err(cancelled());
-    }
-    let md = fs::symlink_metadata(src)?;
-    if md.is_dir() {
-        fs::create_dir_all(dst)?;
-        for item in fs::read_dir(src)? {
-            let item = item?;
-            copy_tree(&item.path(), &dst.join(item.file_name()), progress)?;
+/// A name next to `dst` that nothing else uses, for writing a replacement
+/// before it takes `dst`'s place.
+fn temp_beside(dst: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    dst.with_file_name(format!("~qs-{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Relaxed)))
+}
+
+/// Put the finished `tmp` where `dst` is, in one step.
+fn swap_in(tmp: &Path, dst: &Path) -> io::Result<()> {
+    match fs::rename(tmp, dst) {
+        // A read-only file can't be replaced until that mark is taken off.
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let mut permissions = fs::symlink_metadata(dst)?.permissions();
+            if !permissions.readonly() {
+                return Err(e);
+            }
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            fs::set_permissions(dst, permissions)?;
+            fs::rename(tmp, dst)
         }
-        Ok(())
-    } else if md.file_type().is_symlink() && src.is_dir() {
-        // A link to a folder: skipped rather than followed, since it may
-        // point back up the tree and never end.
-        Ok(())
-    } else {
-        if let Ok(mut current) = progress.current.lock() {
-            *current = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        }
-        copy_file(src, dst, progress)
+        other => other,
     }
 }
 
+/// Copy `src` to `dst` without ever leaving `dst` damaged. If a file is
+/// already there, the new one is written beside it under a temporary name
+/// and swapped in only once it is complete.
+fn copy_file_safely(src: &Path, dst: &Path, run: &mut Run) -> io::Result<()> {
+    if taken(dst) {
+        let tmp = temp_beside(dst);
+        let result = copy_file(src, &tmp, run.progress).and_then(|()| swap_in(&tmp, dst));
+        if result.is_err() {
+            let _ = remove_file_force(&tmp);
+        } else {
+            run.replaced = true;
+        }
+        result
+    } else {
+        match copy_file(src, dst, run.progress) {
+            Ok(()) => {
+                run.created.push(dst.to_path_buf());
+                Ok(())
+            }
+            Err(e) => {
+                // Nothing was here before, so whatever is here now is ours.
+                let _ = remove_file_force(dst);
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Copy `src` (a file or a whole folder) to `dst`; when `moving`, each file's
+/// original is removed as soon as its copy is safely in place.
+///
+/// A file that can't be copied is noted in `run.failures` and passed over,
+/// so one locked file doesn't stop a large copy. Only a cancel ends it early.
+fn copy_tree(src: &Path, dst: &Path, moving: bool, run: &mut Run) -> Result<(), Cancelled> {
+    if run.progress.wait_if_paused() {
+        return Err(Cancelled);
+    }
+    let md = match fs::symlink_metadata(src) {
+        Ok(md) => md,
+        Err(e) => {
+            run.fail(src, e);
+            return Ok(());
+        }
+    };
+    if md.file_type().is_symlink() && src.is_dir() {
+        // A link to a folder: left out rather than followed, since it may
+        // point back up the tree and never end. It is counted, so the user
+        // is told instead of finding out later.
+        run.skipped_links += 1;
+        return Ok(());
+    }
+    if md.is_dir() {
+        if !taken(dst) {
+            if let Err(e) = fs::create_dir(dst) {
+                run.fail(src, e);
+                return Ok(());
+            }
+            run.created.push(dst.to_path_buf());
+        } else if dst.is_dir() {
+            run.replaced = true; // merging into a folder that was already there
+        } else {
+            run.fail(src, "a file with this name is in the way");
+            return Ok(());
+        }
+        let reader = match fs::read_dir(src) {
+            Ok(reader) => reader,
+            Err(e) => {
+                run.fail(src, e);
+                return Ok(());
+            }
+        };
+        for item in reader {
+            match item {
+                Ok(item) => copy_tree(&item.path(), &dst.join(item.file_name()), moving, run)?,
+                Err(e) => run.fail(src, e),
+            }
+        }
+        if moving {
+            // Goes only if everything inside was moved out.
+            let _ = fs::remove_dir(src);
+        }
+        return Ok(());
+    }
+
+    if dst.is_dir() {
+        run.fail(src, "a folder with this name is in the way");
+        return Ok(());
+    }
+    run.progress.set_current(src);
+    match copy_file_safely(src, dst, run) {
+        Ok(()) => {
+            if moving && let Err(e) = remove_file_force(src) {
+                run.fail(src, format!("copied, but the original could not be removed: {e}"));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(Cancelled),
+        Err(e) => run.fail(src, e),
+    }
+    Ok(())
+}
+
+/// Whether two paths name the same place, ignoring upper and lower case.
+fn same_path(a: &Path, b: &Path) -> bool {
+    a.components().count() == b.components().count() && is_inside(a, b)
+}
+
+/// Whether `inner` is `outer` itself or somewhere beneath it, ignoring upper
+/// and lower case (Windows treats "C:\Data" and "c:\data" as one folder).
+fn is_inside(inner: &Path, outer: &Path) -> bool {
+    let mut inner = inner.components();
+    outer.components().all(|step| inner.next().is_some_and(|i| i.as_os_str().eq_ignore_ascii_case(step.as_os_str())))
+}
+
+fn check_space(dest_dir: &Path, needed: u64) -> io::Result<()> {
+    match crate::win::disk_space(dest_dir) {
+        Some((_, free)) if needed > free => Err(io::Error::other(format!(
+            "not enough space: {} needed, {} free",
+            human_size(needed),
+            human_size(free)
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Move `from` to `to` (which must be free), across drives if need be.
+/// Used to undo a move or a rename.
+pub(crate) fn move_path(from: &Path, to: &Path) -> io::Result<()> {
+    if fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    let progress = Progress::default();
+    let mut run = Run::new(&progress, false);
+    match copy_tree(from, to, true, &mut run) {
+        Err(Cancelled) => Err(cancelled()),
+        Ok(()) => match run.failures.first() {
+            None => Ok(()),
+            Some(failure) => Err(io::Error::other(failure.error.clone())),
+        },
+    }
+}
+
+/// How one top-level item ended up.
+#[derive(Debug)]
+pub(crate) enum Pasted {
+    /// Left out because of a name clash.
+    Skipped,
+    /// Copied or moved to `dst`. `clean` means nothing that existed before
+    /// was replaced or merged into, so it can be undone exactly.
+    Done { dst: PathBuf, clean: bool },
+}
+
 /// Copy or move one top-level item into `dest_dir`.
-/// Returns Ok(false) if it was skipped because of a name clash.
-pub(crate) fn paste_item(
-    src: &Path,
-    dest_dir: &Path,
-    cut: bool,
-    on_conflict: OnConflict,
-    progress: &Progress,
-) -> io::Result<bool> {
+///
+/// An error means the item as a whole could not be done (or the job was
+/// cancelled). Trouble with single files inside a folder is added to
+/// `run.failures` instead, and the rest of the folder still goes.
+fn paste_item(src: &Path, dest_dir: &Path, cut: bool, on_conflict: OnConflict, run: &mut Run) -> io::Result<Pasted> {
     let name = src.file_name().ok_or_else(|| io::Error::other("can't copy a drive root"))?;
-    if dest_dir.starts_with(src) {
+    if is_inside(dest_dir, src) {
         return Err(io::Error::other("can't put a folder inside itself"));
     }
-    let same_folder = src.parent() == Some(dest_dir);
+    let same_folder = src.parent().is_some_and(|parent| same_path(parent, dest_dir));
     if cut && same_folder {
-        return Ok(true); // Moving something to where it already is.
+        // Moving something to where it already is.
+        return Ok(Pasted::Done { dst: src.to_path_buf(), clean: false });
     }
 
     let plain = dest_dir.join(name);
     let dst = if same_folder {
         unique_dest(dest_dir, name) // Copy next to itself: always a new name.
-    } else if plain.exists() {
+    } else if taken(&plain) {
         match on_conflict {
-            OnConflict::Skip => return Ok(false),
+            OnConflict::Skip => return Ok(Pasted::Skipped),
             OnConflict::Replace => plain,
             OnConflict::KeepBoth | OnConflict::Ask => unique_dest(dest_dir, name),
         }
     } else {
         plain
     };
+    let fresh = !taken(&dst);
+    run.created.clear();
+    run.replaced = false;
+    let problems_before = run.failures.len();
 
-    if !cut {
-        copy_tree(src, &dst, progress)?;
-        return Ok(true);
+    if cut {
+        // On the same drive a rename is instant, and it replaces an existing
+        // file in a single step: the old file is there until the new one is.
+        // (A folder can't be renamed over a folder; that is merged below.)
+        let src_is_file = !fs::symlink_metadata(src)?.is_dir();
+        let can_rename = fresh || (src_is_file && dst.is_file());
+        if !run.no_rename && can_rename && fs::rename(src, &dst).is_ok() {
+            return Ok(Pasted::Done { dst, clean: fresh });
+        }
+        // Another drive: it has to be copied over and then removed here.
+        let size = tree_size(src, run.progress);
+        run.progress.total_bytes.fetch_add(size, Relaxed);
+        if fresh {
+            check_space(dest_dir, size)?;
+        }
     }
 
-    // Moving. Replacing a file: clear it out of the way first.
-    if dst.is_file() {
-        fs::remove_file(&dst)?;
+    match copy_tree(src, &dst, cut, run) {
+        Ok(()) => {}
+        Err(Cancelled) => {
+            // A cancelled copy takes back what it made. A cancelled move
+            // can't: the files already moved are gone from the source, so
+            // they stay where they are and the rest stays behind, with
+            // nothing lost.
+            if !cut {
+                run.roll_back();
+            }
+            return Err(cancelled());
+        }
     }
-    // A rename is instant on the same drive. It fails across drives (and
-    // when merging into an existing folder), so then copy and delete.
-    if !dst.exists() && fs::rename(src, &dst).is_ok() {
-        return Ok(true);
-    }
-    progress.total_bytes.fetch_add(tree_size(src, progress), Relaxed);
-    copy_tree(src, &dst, progress)?;
-    if fs::symlink_metadata(src)?.is_dir() { fs::remove_dir_all(src)? } else { fs::remove_file(src)? }
-    Ok(true)
+    let clean = fresh && !run.replaced && run.failures.len() == problems_before;
+    Ok(Pasted::Done { dst, clean })
 }
 
 /// Names in the request that already exist at the destination.
 pub(crate) fn find_clashes(req: &PasteRequest) -> Vec<String> {
     req.sources
         .iter()
-        .filter(|src| src.parent() != Some(req.dest_dir.as_path()))
+        .filter(|src| !src.parent().is_some_and(|parent| same_path(parent, &req.dest_dir)))
         .filter_map(|src| src.file_name())
-        .filter(|name| req.dest_dir.join(name).exists())
+        .filter(|name| taken(&req.dest_dir.join(name)))
         .map(|name| name.to_string_lossy().into_owned())
         .collect()
 }
 
-/// Do the whole request on the calling thread; returns the status-bar text.
-pub(crate) fn run_paste(req: &PasteRequest, progress: &Progress) -> String {
+/// Do the whole request on the calling thread.
+pub(crate) fn run_paste(req: &PasteRequest, progress: &Progress) -> Outcome {
+    run_paste_with(req, progress, false)
+}
+
+fn run_paste_with(req: &PasteRequest, progress: &Progress, no_rename: bool) -> Outcome {
     let verb = if req.cut { "Moved" } else { "Copied" };
+    let total = req.sources.len();
     if !req.cut {
-        let total: u64 = req.sources.iter().map(|src| tree_size(src, progress)).sum();
-        progress.total_bytes.store(total, Relaxed);
+        let bytes: u64 = req.sources.iter().map(|src| tree_size(src, progress)).sum();
+        progress.total_bytes.store(bytes, Relaxed);
+        // Find out now, not after an hour of copying. (When files are being
+        // replaced the space they free isn't known, so that case is let through.)
+        if !req.may_replace()
+            && !progress.cancel.load(Relaxed)
+            && let Err(e) = check_space(&req.dest_dir, bytes)
+        {
+            return Outcome {
+                text: format!("Nothing copied — {e} on the destination drive"),
+                failures: Vec::new(),
+                retry: Some(req.clone()),
+                undo: None,
+            };
+        }
     }
 
+    let mut run = Run::new(progress, no_rename);
     let (mut ok, mut skipped) = (0, 0);
-    let mut first_err = None;
+    let mut failed_sources = Vec::new();
+    let mut clean_pairs = Vec::new();
     for src in &req.sources {
-        if progress.cancel.load(Relaxed) {
+        if progress.wait_if_paused() {
             break;
         }
-        match paste_item(src, &req.dest_dir, req.cut, req.on_conflict, progress) {
-            Ok(true) => ok += 1,
-            Ok(false) => skipped += 1,
+        let problems_before = run.failures.len();
+        let choice = src.file_name().map_or(req.on_conflict, |name| req.choice_for(name));
+        match paste_item(src, &req.dest_dir, req.cut, choice, &mut run) {
+            Ok(Pasted::Skipped) => skipped += 1,
+            Ok(Pasted::Done { dst, clean }) => {
+                if run.failures.len() > problems_before {
+                    failed_sources.push(src.clone());
+                } else {
+                    ok += 1;
+                    if clean {
+                        clean_pairs.push((src.clone(), dst));
+                    }
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
             Err(e) => {
-                first_err.get_or_insert_with(|| format!("{}: {e}", src.display()));
+                run.fail(src, e);
+                failed_sources.push(src.clone());
             }
         }
         progress.done_items.fetch_add(1, Relaxed);
     }
 
-    let total = req.sources.len();
-    if progress.cancel.load(Relaxed) {
-        return format!("Cancelled — {verb} {ok} of {total}");
+    let mut text = if progress.cancel.load(Relaxed) {
+        format!("Cancelled — {verb} {ok} of {total}")
+    } else {
+        match run.failures.first() {
+            None if skipped == 0 => format!("{verb} {ok} item(s)"),
+            None => format!("{verb} {ok} item(s), skipped {skipped}"),
+            Some(first) => {
+                let more = run.failures.len() - 1;
+                let and_more = if more > 0 { format!(" (and {more} more)") } else { String::new() };
+                format!("{verb} {ok} of {total} — failed on {}: {}{and_more}", first.path.display(), first.error)
+            }
+        }
+    };
+    if run.skipped_links > 0 {
+        text += &format!(" · {} folder link(s) left out", run.skipped_links);
     }
-    match first_err {
-        None if skipped == 0 => format!("{verb} {ok} item(s)"),
-        None => format!("{verb} {ok} item(s), skipped {skipped}"),
-        Some(e) => format!("{verb} {ok} of {total} — failed on {e}"),
-    }
+
+    let undo = if clean_pairs.is_empty() {
+        None
+    } else if req.cut {
+        Some(UndoOp::Moved(clean_pairs))
+    } else {
+        Some(UndoOp::Created(clean_pairs.into_iter().map(|(_, dst)| dst).collect()))
+    };
+    let retry = (!failed_sources.is_empty()).then(|| PasteRequest { sources: failed_sources, ..req.clone() });
+    Outcome { text, failures: run.failures, retry, undo }
 }
 
-/// Run a paste on a worker thread. With `OnConflict::Ask` and a name clash,
-/// nothing is copied: the request comes back as `Msg::Conflict` so the UI can
-/// ask and start it again with the answer.
-pub fn spawn_paste(job_id: u64, req: PasteRequest, progress: Arc<Progress>, tx: Sender<Msg>, ctx: egui::Context) {
+// ---- the queue ------------------------------------------------------------
+
+/// What a queued job is to do.
+pub enum Work {
+    Paste(PasteRequest),
+    /// Pack these into one new .zip file in the folder.
+    Zip(Vec<PathBuf>, PathBuf),
+    /// Unpack each of these .zip files into a folder of its own in the folder.
+    Unzip(Vec<PathBuf>, PathBuf),
+}
+
+pub struct Queued {
+    pub id: u64,
+    pub work: Work,
+    pub progress: Arc<Progress>,
+}
+
+pub type Queue = Sender<Queued>;
+
+/// Start the one thread that works through the queue, a job at a time.
+pub fn start_queue(tx: Sender<Msg>, ctx: egui::Context) -> Queue {
+    let (queue, jobs) = mpsc::channel::<Queued>();
+    thread::spawn(move || {
+        for job in jobs {
+            job.progress.started.store(true, Relaxed);
+            ctx.request_repaint();
+            let outcome = if job.progress.wait_if_paused() {
+                Outcome::message("Cancelled")
+            } else {
+                match &job.work {
+                    Work::Paste(req) => run_paste(req, &job.progress),
+                    Work::Zip(sources, dest_dir) => crate::archive::zip(sources, dest_dir, &job.progress),
+                    Work::Unzip(archives, dest_dir) => crate::archive::unzip(archives, dest_dir, &job.progress),
+                }
+            };
+            if tx.send(Msg::JobDone(job.id, outcome)).is_err() {
+                return; // The app has closed.
+            }
+            ctx.request_repaint();
+        }
+    });
+    queue
+}
+
+/// Get a paste ready on a thread of its own, then put it in the queue. With
+/// `OnConflict::Ask` and a name clash, nothing is queued: the request comes
+/// back as `Msg::Conflict` so the UI can ask and send it again with answers.
+pub fn spawn_paste(
+    job_id: u64,
+    req: PasteRequest,
+    progress: Arc<Progress>,
+    queue: &Queue,
+    tx: Sender<Msg>,
+    ctx: egui::Context,
+) {
+    let queue = queue.clone();
     thread::spawn(move || {
         if req.on_conflict == OnConflict::Ask {
             let clashes = find_clashes(&req);
@@ -282,9 +681,7 @@ pub fn spawn_paste(job_id: u64, req: PasteRequest, progress: Arc<Progress>, tx: 
                 return;
             }
         }
-        let text = run_paste(&req, &progress);
-        let _ = tx.send(Msg::OpDone(Some(job_id), text));
-        ctx.request_repaint();
+        let _ = queue.send(Queued { id: job_id, work: Work::Paste(req), progress });
     });
 }
 

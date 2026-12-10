@@ -17,12 +17,36 @@ impl Drop for TempDir {
     }
 }
 
+/// Paste one item. True if it was copied or moved, false if it was skipped.
 fn paste(src: &Path, dest_dir: &Path, cut: bool, on_conflict: OnConflict) -> io::Result<bool> {
-    paste_item(src, dest_dir, cut, on_conflict, &Progress::default())
+    let progress = Progress::default();
+    let mut run = Run::new(&progress, false);
+    let pasted = paste_item(src, dest_dir, cut, on_conflict, &mut run)?;
+    assert!(run.failures.is_empty(), "unexpected failure: {}", run.failures[0].error);
+    Ok(matches!(pasted, Pasted::Done { .. }))
 }
 
 fn request(sources: Vec<PathBuf>, dest_dir: &Path, cut: bool, on_conflict: OnConflict) -> PasteRequest {
-    PasteRequest { sources, dest_dir: dest_dir.to_path_buf(), cut, on_conflict }
+    PasteRequest { on_conflict, ..PasteRequest::new(sources, dest_dir.to_path_buf(), cut) }
+}
+
+/// Queue a request the way the app does and wait for it to finish.
+fn run_queued(id: u64, req: PasteRequest, progress: Arc<Progress>) -> Outcome {
+    let (tx, rx) = mpsc::channel();
+    let queue = start_queue(tx.clone(), egui::Context::default());
+    spawn_paste(id, req, progress, &queue, tx, egui::Context::default());
+    match rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(Msg::JobDone(done, outcome)) if done == id => outcome,
+        _ => panic!("the job did not finish"),
+    }
+}
+
+/// The names in a folder, sorted.
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> =
+        fs::read_dir(dir).unwrap().map(|item| item.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
 }
 
 fn read(path: PathBuf) -> String {
@@ -157,7 +181,8 @@ fn asking_reports_clashes_and_touches_nothing() {
     fs::write(src_dir.join("free.txt"), "x").unwrap();
     let req = request(vec![src_dir.join("f.txt"), src_dir.join("free.txt")], &dst_dir, false, OnConflict::Ask);
     let (tx, rx) = mpsc::channel();
-    spawn_paste(9, req, Arc::new(Progress::default()), tx, egui::Context::default());
+    let queue = start_queue(tx.clone(), egui::Context::default());
+    spawn_paste(9, req, Arc::new(Progress::default()), &queue, tx, egui::Context::default());
 
     let Ok(Msg::Conflict(9, back, clashes)) = rx.recv_timeout(Duration::from_secs(10)) else {
         panic!("expected a conflict report")
@@ -179,11 +204,11 @@ fn progress_counts_every_byte_and_item() {
 
     let req = request(vec![t.0.join("src/a.bin"), t.0.join("src/d")], &t.0.join("dst"), false, OnConflict::Ask);
     let progress = Arc::new(Progress::default());
-    let (tx, rx) = mpsc::channel();
-    spawn_paste(1, req, progress.clone(), tx, egui::Context::default());
-    let Ok(Msg::OpDone(Some(1), text)) = rx.recv_timeout(Duration::from_secs(20)) else { panic!("no OpDone") };
+    let outcome = run_queued(1, req, progress.clone());
 
-    assert_eq!(text, "Copied 2 item(s)");
+    assert_eq!(outcome.text, "Copied 2 item(s)");
+    assert!(outcome.failures.is_empty());
+    assert!(progress.started.load(Relaxed));
     assert_eq!(progress.total_bytes.load(Relaxed), 370_000);
     assert_eq!(progress.done_bytes.load(Relaxed), 370_000);
     assert_eq!(progress.done_items.load(Relaxed), 2);
@@ -216,9 +241,10 @@ fn cancel_stops_before_copying_anything_more() {
     let progress = Progress::default();
     progress.cancel.store(true, Relaxed);
 
-    let text = run_paste(&req, &progress);
+    let outcome = run_paste(&req, &progress);
 
-    assert_eq!(text, "Cancelled — Moved 0 of 2");
+    assert_eq!(outcome.text, "Cancelled — Moved 0 of 2");
+    assert!(outcome.undo.is_none());
     assert!(t.0.join("a.txt").exists() && t.0.join("b.txt").exists());
     assert_eq!(fs::read_dir(t.0.join("dst")).unwrap().count(), 0);
 }
@@ -228,43 +254,260 @@ fn cancel_mid_file_leaves_no_partial_copy() {
     let t = TempDir::new("cancelmid");
     fs::create_dir(t.0.join("dst")).unwrap();
     let src = t.0.join("big.bin");
-    fs::write(&src, vec![7u8; 64 * 1024 * 1024]).unwrap();
-    let progress = Arc::new(Progress::default());
+    fs::write(&src, vec![7u8; 48 * 1024 * 1024]).unwrap();
+    // The cancel comes from inside the copy, at the first report of bytes
+    // written, so it lands part-way through this file on every run.
+    let progress = Progress::default();
+    progress.cancel_at.store(1, Relaxed);
 
-    // Flip the switch as soon as the first bytes have been written.
-    let watcher = {
-        let progress = progress.clone();
-        thread::spawn(move || {
-            while progress.done_bytes.load(Relaxed) == 0 && !progress.cancel.load(Relaxed) {
-                thread::yield_now();
-            }
-            progress.cancel.store(true, Relaxed);
-        })
-    };
-    let result = paste_item(&src, &t.0.join("dst"), false, OnConflict::Ask, &progress);
-    progress.cancel.store(true, Relaxed);
-    watcher.join().unwrap();
+    let outcome = run_paste(&request(vec![src.clone()], &t.0.join("dst"), false, OnConflict::Ask), &progress);
 
-    // Either the cancel landed mid-copy (the usual case) or the disk was so
-    // fast the copy finished first; a half-written file is never acceptable.
-    match result {
-        Err(e) => {
-            assert_eq!(e.kind(), io::ErrorKind::Interrupted);
-            assert!(!t.0.join("dst/big.bin").exists(), "partial file left behind");
-        }
-        Ok(_) => assert_eq!(fs::metadata(t.0.join("dst/big.bin")).unwrap().len(), 64 * 1024 * 1024),
-    }
-    assert!(src.exists());
+    assert_eq!(outcome.text, "Cancelled — Copied 0 of 1");
+    let done = progress.done_bytes.load(Relaxed);
+    assert!(done > 0 && done < 48 * 1024 * 1024, "the cancel should land mid-file, not at {done} bytes");
+    assert!(names_in(&t.0.join("dst")).is_empty(), "a partial file was left behind");
+    assert_eq!(fs::metadata(&src).unwrap().len(), 48 * 1024 * 1024);
 }
 
 #[test]
-fn failures_are_named_in_the_status_text() {
+fn cancelled_folder_copy_takes_back_what_it_made() {
+    let t = TempDir::new("cancelfolder");
+    fs::create_dir_all(t.0.join("tree/sub")).unwrap();
+    fs::create_dir(t.0.join("dst")).unwrap();
+    for n in 0..6 {
+        fs::write(t.0.join(format!("tree/{n}.bin")), vec![1u8; 1000]).unwrap();
+        fs::write(t.0.join(format!("tree/sub/{n}.bin")), vec![2u8; 1000]).unwrap();
+    }
+    fs::write(t.0.join("dst/already-here.txt"), "mine").unwrap();
+    // Stop once a few of the twelve files have been copied.
+    let progress = Progress::default();
+    progress.cancel_at.store(3500, Relaxed);
+
+    let outcome = run_paste(&request(vec![t.0.join("tree")], &t.0.join("dst"), false, OnConflict::Ask), &progress);
+
+    assert_eq!(outcome.text, "Cancelled — Copied 0 of 1");
+    assert_eq!(names_in(&t.0.join("dst")), ["already-here.txt"], "the half-made copy must be gone");
+    assert_eq!(names_in(&t.0.join("tree")).len(), 7, "the source is untouched");
+}
+
+#[test]
+fn cancelled_move_loses_nothing() {
+    let t = TempDir::new("cancelmove");
+    fs::create_dir_all(t.0.join("tree")).unwrap();
+    fs::create_dir(t.0.join("dst")).unwrap();
+    for n in 0..6 {
+        fs::write(t.0.join(format!("tree/{n}.bin")), vec![1u8; 1000]).unwrap();
+    }
+    let progress = Progress::default();
+    progress.cancel_at.store(2500, Relaxed);
+    let req = request(vec![t.0.join("tree")], &t.0.join("dst"), true, OnConflict::Ask);
+
+    // As if the destination were another drive: copy, then delete.
+    run_paste_with(&req, &progress, true);
+
+    // Every file is in exactly one of the two places.
+    let (left, arrived) = (names_in(&t.0.join("tree")), names_in(&t.0.join("dst/tree")));
+    assert!(!left.is_empty() && !arrived.is_empty(), "the cancel should land part-way");
+    let mut all = [left, arrived].concat();
+    all.sort();
+    assert_eq!(all, ["0.bin", "1.bin", "2.bin", "3.bin", "4.bin", "5.bin"]);
+}
+
+#[test]
+fn moving_to_another_drive_copies_then_removes() {
+    let t = TempDir::new("crossdrive");
+    fs::create_dir_all(t.0.join("src/d/sub")).unwrap();
+    fs::create_dir(t.0.join("dst")).unwrap();
+    fs::write(t.0.join("src/d/a.txt"), "a").unwrap();
+    fs::write(t.0.join("src/d/sub/b.txt"), "b").unwrap();
+    fs::write(t.0.join("src/f.txt"), "new").unwrap();
+    fs::write(t.0.join("dst/f.txt"), "old").unwrap();
+    let progress = Progress::default();
+    let req = request(vec![t.0.join("src/d"), t.0.join("src/f.txt")], &t.0.join("dst"), true, OnConflict::Replace);
+
+    let outcome = run_paste_with(&req, &progress, true);
+
+    assert_eq!(outcome.text, "Moved 2 item(s)");
+    assert_eq!(read(t.0.join("dst/d/a.txt")), "a");
+    assert_eq!(read(t.0.join("dst/d/sub/b.txt")), "b");
+    assert_eq!(read(t.0.join("dst/f.txt")), "new");
+    assert!(names_in(&t.0.join("src")).is_empty(), "the originals must be gone");
+    assert_eq!(names_in(&t.0.join("dst")), ["d", "f.txt"], "no temporary file may be left");
+    assert_eq!(progress.done_bytes.load(Relaxed), 5);
+    // Only the folder arrived somewhere empty; the file replaced another,
+    // which undo could not bring back.
+    let Some(UndoOp::Moved(pairs)) = outcome.undo else { panic!("the folder move can be undone") };
+    assert_eq!(pairs, [(t.0.join("src/d"), t.0.join("dst/d"))]);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_replace_that_fails_keeps_the_old_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (_t, src_dir, dst_dir) = clash_setup("failreplace");
+    // Held open with no sharing: nobody else can read it, so the copy fails.
+    let _locked = fs::File::options().read(true).share_mode(0).open(src_dir.join("f.txt")).unwrap();
+
+    // Once as a copy, once as a move to "another drive".
+    for cut in [false, true] {
+        let req = request(vec![src_dir.join("f.txt")], &dst_dir, cut, OnConflict::Replace);
+        let outcome = run_paste_with(&req, &Progress::default(), cut);
+
+        assert_eq!(outcome.failures.len(), 1, "{}", outcome.text);
+        assert_eq!(outcome.failures[0].path, src_dir.join("f.txt"));
+        assert_eq!(read(dst_dir.join("f.txt")), "old", "the file being replaced must survive");
+        assert_eq!(names_in(&dst_dir), ["f.txt"], "no temporary file may be left");
+        assert!(outcome.undo.is_none());
+        let retry = outcome.retry.expect("a failed item can be tried again");
+        assert_eq!(retry.sources, [src_dir.join("f.txt")]);
+        assert_eq!(retry.on_conflict, OnConflict::Replace);
+    }
+}
+
+#[test]
+fn replace_gets_past_a_read_only_file() {
+    let (_t, src_dir, dst_dir) = clash_setup("readonly");
+    let mut permissions = fs::metadata(dst_dir.join("f.txt")).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(dst_dir.join("f.txt"), permissions).unwrap();
+
+    assert!(paste(&src_dir.join("f.txt"), &dst_dir, false, OnConflict::Replace).unwrap());
+    assert_eq!(read(dst_dir.join("f.txt")), "new");
+    assert_eq!(names_in(&dst_dir), ["f.txt"]);
+}
+
+#[test]
+fn every_failure_is_listed_and_the_rest_still_goes() {
     let t = TempDir::new("pastemsg");
     fs::write(t.0.join("ok.txt"), "x").unwrap();
     let dst = t.0.join("dst");
     fs::create_dir(&dst).unwrap();
-    let req = request(vec![t.0.join("ok.txt"), t.0.join("missing.txt")], &dst, false, OnConflict::Ask);
-    let text = run_paste(&req, &Progress::default());
-    assert!(text.starts_with("Copied 1 of 2"), "{text}");
+    let sources = vec![t.0.join("missing-1.txt"), t.0.join("ok.txt"), t.0.join("missing-2.txt")];
+    let outcome = run_paste(&request(sources, &dst, false, OnConflict::Ask), &Progress::default());
+
+    assert!(outcome.text.starts_with("Copied 1 of 3"), "{}", outcome.text);
+    assert!(outcome.text.ends_with("(and 1 more)"), "{}", outcome.text);
     assert!(dst.join("ok.txt").exists());
+    let failed: Vec<&PathBuf> = outcome.failures.iter().map(|f| &f.path).collect();
+    assert_eq!(failed, [&t.0.join("missing-1.txt"), &t.0.join("missing-2.txt")]);
+    assert_eq!(outcome.retry.unwrap().sources, [t.0.join("missing-1.txt"), t.0.join("missing-2.txt")]);
+    // What did arrive can still be undone.
+    let Some(UndoOp::Created(made)) = outcome.undo else { panic!("no undo") };
+    assert_eq!(made, [dst.join("ok.txt")]);
+}
+
+#[cfg(windows)]
+#[test]
+fn folder_links_are_left_out_and_said_so() {
+    let t = TempDir::new("links");
+    fs::create_dir_all(t.0.join("tree")).unwrap();
+    fs::create_dir_all(t.0.join("elsewhere")).unwrap();
+    fs::create_dir(t.0.join("dst")).unwrap();
+    fs::write(t.0.join("tree/real.txt"), "r").unwrap();
+    fs::write(t.0.join("elsewhere/far.txt"), "f").unwrap();
+    // A junction needs no special rights, unlike a symbolic link.
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(t.0.join("tree").join("link"))
+        .arg(t.0.join("elsewhere"))
+        .output();
+    if !made.is_ok_and(|out| out.status.success()) {
+        eprintln!("could not make a folder link here; test skipped");
+        return;
+    }
+
+    let req = request(vec![t.0.join("tree")], &t.0.join("dst"), false, OnConflict::Ask);
+    let outcome = run_paste(&req, &Progress::default());
+
+    assert_eq!(outcome.text, "Copied 1 item(s) · 1 folder link(s) left out");
+    assert_eq!(names_in(&t.0.join("dst/tree")), ["real.txt"]);
+    assert!(t.0.join("elsewhere/far.txt").exists());
+}
+
+#[test]
+fn copying_onto_itself_is_noticed_whatever_the_capitals() {
+    let t = TempDir::new("samecase");
+    fs::write(t.0.join("f.txt"), "data").unwrap();
+    let shouted = PathBuf::from(t.0.to_string_lossy().to_uppercase());
+    assert!(paste(&t.0.join("f.txt"), &shouted, false, OnConflict::Replace).unwrap());
+    assert_eq!(read(t.0.join("f.txt")), "data");
+    assert_eq!(read(t.0.join("f (2).txt")), "data");
+    // And a folder can't be put inside itself by spelling it differently.
+    fs::create_dir(t.0.join("d")).unwrap();
+    assert!(paste(&t.0.join("d"), &shouted.join("D"), false, OnConflict::KeepBoth).is_err());
+}
+
+#[test]
+fn one_name_can_get_its_own_answer() {
+    let (_t, src_dir, dst_dir) = clash_setup("peritem");
+    fs::write(src_dir.join("g.txt"), "new g").unwrap();
+    fs::write(dst_dir.join("g.txt"), "old g").unwrap();
+    let mut req = request(vec![src_dir.join("f.txt"), src_dir.join("g.txt")], &dst_dir, false, OnConflict::Skip);
+    req.per_item = vec![("g.txt".to_owned(), OnConflict::Replace)];
+
+    let outcome = run_paste(&req, &Progress::default());
+
+    assert_eq!(outcome.text, "Copied 1 item(s), skipped 1");
+    assert_eq!(read(dst_dir.join("f.txt")), "old");
+    assert_eq!(read(dst_dir.join("g.txt")), "new g");
+}
+
+#[test]
+fn running_out_of_room_is_found_out_before_copying() {
+    let t = TempDir::new("space");
+    assert!(check_space(&t.0, 0).is_ok());
+    let err = check_space(&t.0, u64::MAX).unwrap_err();
+    assert!(err.to_string().starts_with("not enough space"), "{err}");
+}
+
+#[test]
+fn a_paused_job_waits_and_the_queue_keeps_its_order() {
+    let t = TempDir::new("queue");
+    fs::create_dir_all(t.0.join("dst1")).unwrap();
+    fs::create_dir_all(t.0.join("dst2")).unwrap();
+    fs::write(t.0.join("a.txt"), "a").unwrap();
+    let (tx, rx) = mpsc::channel();
+    let queue = start_queue(tx.clone(), egui::Context::default());
+
+    let first = Arc::new(Progress::default());
+    first.paused.store(true, Relaxed);
+    let second = Arc::new(Progress::default());
+    for (id, dst, progress) in [(1, "dst1", &first), (2, "dst2", &second)] {
+        let req = request(vec![t.0.join("a.txt")], &t.0.join(dst), false, OnConflict::Ask);
+        queue.send(Queued { id, work: Work::Paste(req), progress: progress.clone() }).unwrap();
+    }
+
+    // Wait for the queue to pick the first job up, however busy the machine is.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !first.started.load(Relaxed) {
+        assert!(std::time::Instant::now() < deadline, "the queue never started the first job");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "nothing may finish while the first is paused");
+    assert!(!second.started.load(Relaxed), "the second job must wait for the first");
+    assert!(!t.0.join("dst1/a.txt").exists() && !t.0.join("dst2/a.txt").exists());
+
+    first.paused.store(false, Relaxed);
+    for expected in [1, 2] {
+        let Ok(Msg::JobDone(id, outcome)) = rx.recv_timeout(Duration::from_secs(20)) else { panic!("no result") };
+        assert_eq!((id, outcome.text.as_str()), (expected, "Copied 1 item(s)"));
+    }
+    assert!(t.0.join("dst1/a.txt").exists() && t.0.join("dst2/a.txt").exists());
+}
+
+#[test]
+fn undoing_a_move_puts_things_back() {
+    let t = TempDir::new("moveback");
+    fs::create_dir_all(t.0.join("src/d")).unwrap();
+    fs::create_dir(t.0.join("dst")).unwrap();
+    fs::write(t.0.join("src/d/x.txt"), "x").unwrap();
+    let req = request(vec![t.0.join("src/d")], &t.0.join("dst"), true, OnConflict::Ask);
+    let Some(UndoOp::Moved(pairs)) = run_paste(&req, &Progress::default()).undo else { panic!("no undo") };
+    assert!(!t.0.join("src/d").exists());
+
+    for (original, now) in &pairs {
+        move_path(now, original).unwrap();
+    }
+    assert_eq!(read(t.0.join("src/d/x.txt")), "x");
+    assert!(names_in(&t.0.join("dst")).is_empty());
 }
