@@ -108,6 +108,39 @@ pub struct DriveInfo {
     pub path: PathBuf,
     pub total: u64,
     pub free: u64,
+    /// The drive's own name ("Data"); empty if it has none.
+    pub label: String,
+    pub kind: crate::win::DriveKind,
+}
+
+impl DriveInfo {
+    /// "C:" for the drive at "C:\".
+    pub fn letter(&self) -> String {
+        self.path.display().to_string().trim_end_matches('\\').to_owned()
+    }
+
+    /// What the sidebar and Home page call it: "Data (D:)", or a plain
+    /// description when the drive has no name.
+    pub fn display_name(&self) -> String {
+        let name = if self.label.is_empty() { self.kind_text() } else { &self.label };
+        format!("{name} ({})", self.letter())
+    }
+
+    pub fn kind_text(&self) -> &'static str {
+        use crate::win::DriveKind;
+        match self.kind {
+            DriveKind::Fixed => "Local disk",
+            DriveKind::Removable => "USB drive",
+            DriveKind::Network => "Network drive",
+            DriveKind::Optical => "CD/DVD drive",
+            DriveKind::Other => "Drive",
+        }
+    }
+
+    /// Share of the drive in use, 0 to 1 (0 if the size is unknown).
+    pub fn used(&self) -> f32 {
+        if self.total == 0 { 0.0 } else { self.total.saturating_sub(self.free) as f32 / self.total as f32 }
+    }
 }
 
 pub struct RecentFile {
@@ -545,7 +578,8 @@ pub fn spawn_drive_scan(tx: Sender<Msg>, ctx: egui::Context) {
             .into_iter()
             .map(|path| {
                 let (total, free) = crate::win::disk_space(&path).unwrap_or((0, 0));
-                DriveInfo { path, total, free }
+                let (label, kind) = crate::win::volume_info(&path);
+                DriveInfo { path, total, free, label, kind }
             })
             .collect();
         let _ = tx.send(Msg::Drives(drives));

@@ -47,6 +47,30 @@ unsafe extern "system" {
     fn FindNextChangeNotification(handle: HANDLE) -> i32;
     fn FindCloseChangeNotification(handle: HANDLE) -> i32;
     fn WaitForMultipleObjects(count: u32, handles: *const HANDLE, wait_all: i32, millis: u32) -> u32;
+    fn GetDriveTypeW(root: *const u16) -> u32;
+    fn GetVolumeInformationW(
+        root: *const u16,
+        name: *mut u16,
+        name_len: u32,
+        serial: *mut u32,
+        max_component: *mut u32,
+        flags: *mut u32,
+        fs_name: *mut u16,
+        fs_name_len: u32,
+    ) -> i32;
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn RegGetValueW(
+        key: HANDLE,
+        subkey: *const u16,
+        value: *const u16,
+        flags: u32,
+        kind: *mut u32,
+        data: *mut c_void,
+        len: *mut u32,
+    ) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -292,6 +316,79 @@ pub fn logical_drives() -> Vec<PathBuf> {
     // SAFETY: plain query returning one bit per letter.
     let mask = unsafe { GetLogicalDrives() };
     (0..26u8).filter(|bit| mask & (1 << bit) != 0).map(|bit| PathBuf::from(format!("{}:\\", (b'A' + bit) as char))).collect()
+}
+
+/// What sort of drive a letter is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DriveKind {
+    Fixed,
+    Removable,
+    Network,
+    Optical,
+    Other,
+}
+
+/// The drive's name as Explorer shows it ("Data", or "" if it has none)
+/// and what sort of drive it is. Asking a network drive can take seconds,
+/// so this is only called from a worker.
+pub fn volume_info(root: &Path) -> (String, DriveKind) {
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    const DRIVE_REMOTE: u32 = 4;
+    const DRIVE_CDROM: u32 = 5;
+    let wide = wide(root);
+    // SAFETY: `wide` is NUL-terminated.
+    let kind = match unsafe { GetDriveTypeW(wide.as_ptr()) } {
+        DRIVE_FIXED => DriveKind::Fixed,
+        DRIVE_REMOVABLE => DriveKind::Removable,
+        DRIVE_REMOTE => DriveKind::Network,
+        DRIVE_CDROM => DriveKind::Optical,
+        _ => DriveKind::Other,
+    };
+    let mut name = [0u16; 261];
+    // SAFETY: the buffer and its length match; the other outputs are optional.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            wide.as_ptr(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            0,
+        )
+    };
+    let label = if ok != 0 {
+        let len = name.iter().position(|&u| u == 0).unwrap_or(name.len());
+        String::from_utf16_lossy(&name[..len])
+    } else {
+        String::new()
+    };
+    (label, kind)
+}
+
+/// The accent colour picked in Windows Settings, as 0xRRGGBB.
+pub fn accent_color() -> Option<u32> {
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
+    const RRF_RT_REG_DWORD: u32 = 0x10;
+    let key = wide(r"Software\Microsoft\Windows\DWM");
+    let value = wide("AccentColor");
+    let (mut data, mut len) = (0u32, 4u32);
+    // SAFETY: names are NUL-terminated and `data` holds the 4 bytes asked for.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER as HANDLE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut len,
+        )
+    };
+    // Stored as 0xAABBGGRR.
+    (status == 0).then(|| ((data & 0xff) << 16) | (data & 0xff00) | ((data >> 16) & 0xff))
 }
 
 /// (total bytes, bytes free to this user) for the drive holding `path`.

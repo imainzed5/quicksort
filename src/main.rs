@@ -19,6 +19,7 @@ mod icons;
 mod input;
 mod settings;
 mod shell;
+mod theme;
 mod transfer;
 mod util;
 mod views;
@@ -468,6 +469,7 @@ impl App {
         let tab = std::mem::replace(&mut tabs[active], placeholder);
         let pane2 = saved.second_pane.clone().map(&mut make_tab);
 
+        theme::install(ctx);
         ctx.set_theme(theme_preference(saved.theme));
         ctx.set_zoom_factor(saved.zoom);
 
