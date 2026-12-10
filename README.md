@@ -2,23 +2,47 @@
 
 A fast, lightweight file manager for Windows, written in Rust.
 
-QuickSort exists because Windows Explorer gets slow and stops responding. Its one hard rule: **the window never waits on the disk.** Every folder listing, search, copy, thumbnail and network lookup runs on a background thread, so the interface stays responsive even when a drive or a network share does not.
+QuickSort exists because Windows Explorer gets slow and stops responding. Its one hard rule: **the window never waits on the disk.** Every folder listing, search, copy, rename, thumbnail, clipboard and network lookup runs on a background thread, so the interface stays responsive even when a drive or a network share does not.
 
 ## Features
 
-- **Tabs** — each tab keeps its own folder, history, selection and sort order.
+**Getting around**
+
+- **Tabs** — each tab keeps its own folder, history and selection. Drag to reorder, duplicate, reopen a closed tab. Open tabs come back the next time you start.
+- **Two panes** — two folders side by side (`Ctrl+D`), with "Copy / Move to other pane" and drag and drop between them.
+- **Breadcrumb address bar** — click any part of the path to jump there; click the empty part (or `Ctrl+L`) to type a path, with folder suggestions as you type.
 - **Home dashboard** — drives with free space, your usual places, recent folders and recent files at a glance.
-- **List and thumbnail views** — real Windows file icons, plus image previews in thumbnail view.
-- **File operations** — copy, cut, paste, rename, new folder, delete to the Recycle Bin.
-- **Safe pasting** — a name clash stops and asks (Keep both / Replace / Skip / Cancel) before anything is touched.
-- **Progress and cancel** — large copies show a progress bar and can be cancelled.
+- **Pinned folders** — pin any folder to the sidebar.
+- **Search** — filter the current folder as you type, or press Enter to search its subfolders. Typing over the list jumps to the name you type.
+- **Network** — browse computers and shares, or type `\\server\share` in the address bar.
+
+**Looking at files**
+
+- **List and thumbnail views** — real Windows file icons, plus picture previews in thumbnail view. Names sort the way people read them (`file2` before `file10`).
+- **Preview pane** (`Ctrl+P`) — a large picture or the start of a text file, with details; for a folder, how much is inside.
+- **Folder sizes** — optionally add up the contents of each folder in the Size column.
+- **Theme and text size** — light, dark or follow Windows; zoom with `Ctrl +` / `Ctrl -`.
+- **Auto-refresh** — the list updates when the folder changes on disk.
+
+**Working with files**
+
+- **File operations** — copy, cut, paste, rename, new folder, new file, delete to the Recycle Bin, delete permanently.
+- **Undo** (`Ctrl+Z`) — takes back the last move, rename, new item, copy or delete.
+- **Batch rename** — select several items and press `F2`: find and replace, plus a pattern with a running number, with a preview of every new name.
+- **Zip** — compress the selection to a `.zip`, or extract one, from the right-click menu.
 - **Windows clipboard** — copy in QuickSort and paste in Explorer, or the other way round.
 - **Drag and drop** — inside the app and to or from other windows.
-- **Search** — filter the current folder as you type, or press Enter to search its subfolders.
-- **Windows right-click menu on demand** — "More options…" opens the full shell menu (7-Zip, Send to, and so on) on its own thread, so slow shell add-ons cannot freeze the app. Properties and Open with are built in.
+- **Open terminal here**, **Copy path**, **Properties**, **Open with**.
+- **Windows right-click menu on demand** — "More options…" opens the full shell menu (7-Zip, Send to, and so on) on its own thread, so slow shell add-ons cannot freeze the app.
 - **Recycle Bin** — browse, restore, delete forever, or empty it.
-- **Network** — browse computers and shares, or type `\\server\share` in the address bar.
-- **Auto-refresh** — the list updates when the folder changes on disk.
+
+**Copying safely**
+
+- **A name clash stops and asks** before anything is touched: Keep both / Replace / Skip, for all of them or name by name.
+- **Replace never destroys the old file first.** The new file is written beside it and swapped in only once it is complete, so a failed or cancelled copy leaves the original intact.
+- **Queue, pause and cancel** — jobs run one at a time; each shows progress, speed and time remaining, and can be paused or cancelled. A cancelled copy removes what it had made so far.
+- **Free space is checked first**, not discovered an hour in.
+- **Every problem is listed** — one locked file does not stop the rest, and the items that failed can be retried on their own.
 
 ## Install
 
@@ -30,9 +54,11 @@ You can also open a folder directly:
 quicksort.exe "C:\some\folder"
 ```
 
+Settings (window size, view options, open tabs, pinned folders) are kept in `%APPDATA%\QuickSort`.
+
 ## Build
 
-Requires [Rust](https://rustup.rs) 1.85 or newer (2024 edition) with the MSVC toolchain. Windows only.
+Requires a recent stable [Rust](https://rustup.rs) (2024 edition) with the MSVC toolchain. Windows only.
 
 ```powershell
 cargo build --release
@@ -51,45 +77,63 @@ cargo test
 | Keys | Action |
 | --- | --- |
 | `Ctrl+T` / `Ctrl+W` | New tab / close tab |
+| `Ctrl+Shift+T` | Reopen the last closed tab |
 | `Ctrl+Tab`, `Ctrl+1`…`Ctrl+9` | Switch tabs |
+| `Ctrl+D` / `F6` | Two panes on or off / switch pane |
+| `Ctrl+P` | Preview pane on or off |
 | `Enter` | Open the selection |
+| `Alt+Enter` | Properties |
 | `Backspace`, `Alt+Up` | Go to the parent folder |
 | `Alt+Left` / `Alt+Right` | Back / forward |
 | `Alt+Home` | Home dashboard |
 | `F5` | Refresh |
-| `Ctrl+L` | Focus the address bar |
+| `Ctrl+L` | Type a path in the address bar |
 | `Ctrl+F` | Focus the filter box (Enter searches subfolders, `Esc` ends the search) |
+| Letters | Jump to the name that starts with what you type |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / cut / paste |
+| `Ctrl+Z` | Undo |
 | `Ctrl+A` | Select all |
-| `F2` | Rename |
-| `Delete` | Move to the Recycle Bin |
+| `Ctrl+Shift+N` | New folder |
+| `F2` | Rename (several selected: batch rename) |
+| `Delete` / `Shift+Delete` | Move to the Recycle Bin / delete permanently |
+| `Ctrl +` / `Ctrl -` / `Ctrl+0` | Text size |
 | Arrow keys, `PageUp` / `PageDown`, `Home` / `End` | Move the cursor (hold `Shift` to extend the selection) |
 
 ## How it is built
 
 - **UI:** [egui](https://github.com/emilk/egui) / eframe with the OpenGL (`glow`) renderer, chosen over wgpu for lower memory use and a smaller executable.
 - **Threading:** workers send results to the UI over a channel and request a repaint. Each listing carries a generation number, so a result for a folder you have already left is dropped.
-- **Windows integration:** the clipboard, copy engine, Properties dialog and network enumeration call Win32 directly; the shell menu, drag and drop, icons and thumbnails go through COM using the [`windows`](https://crates.io/crates/windows) crate.
+- **Drawing only what is needed:** only visible rows are built; column texts are written once when a folder is read; a folder still streaming in is re-sorted a few times a second rather than once per batch; icons and thumbnails live in a cache with a memory budget.
+- **Windows integration:** the clipboard, copy engine, change notifications and network enumeration call Win32 directly; the shell menu, drag and drop, icons and thumbnails go through COM using the [`windows`](https://crates.io/crates/windows) crate.
 
 | File | Purpose |
 | --- | --- |
-| `src/main.rs` | App state, tabs, views and input handling |
-| `src/fsops.rs` | Folder listing, search, drive and home scans, folder watcher, Recycle Bin |
-| `src/transfer.rs` | Copy and move engine with progress, cancel and conflict handling |
-| `src/shell.rs` | Shell context menu, drag-out, icons and thumbnails (COM) |
+| `src/main.rs` | App state, tabs, the two panes, navigation, receiving worker results |
+| `src/actions.rs` | Everything the user can do, as values, and what each one does |
+| `src/input.rs` | Keyboard and mouse-button shortcuts |
+| `src/views.rs` | Tab strip, toolbar, address bar, sidebar, list, grid, Home, preview pane |
+| `src/dialogs.rs` | Job progress, name-clash and delete questions, batch rename, Recycle Bin, Network |
+| `src/fsops.rs` | Folder listing, search, rename, create, delete, undo, drive and home scans |
+| `src/transfer.rs` | Copy and move engine: queue, pause, cancel, safe replace, error list |
+| `src/archive.rs` | Zip and unzip |
+| `src/watch.rs` | Folder watcher (change notifications, with polling as a fallback) |
+| `src/shell.rs` | Shell context menu, Properties, drag-out, icons and thumbnails (COM) |
 | `src/icons.rs` | Icon and thumbnail cache with background loaders |
-| `src/win.rs` | Raw Win32 helpers: clipboard, long paths, Properties, network |
+| `src/settings.rs` | Saved settings and session |
+| `src/util.rs` | Sizes, dates, natural sorting, name checks |
+| `src/win.rs` | Raw Win32 helpers: clipboard, long paths, drives, change notifications, network |
 
 ## Status and known limits
 
 QuickSort is at an early stage (version 0.1.0).
 
 - Windows only.
-- Keyboard handling, the clipboard, name-clash handling, subfolder search and auto-refresh are covered by automated tests against the running app. Drag and drop, the Windows shell menu and the copy progress panel have had little testing so far.
+- The copy engine, undo, rename, zip, folder watcher, settings and icon cache are covered by unit tests (`cargo test`). The newer parts of the interface — two panes, tab dragging, batch rename, the per-name clash choices and the pause button — have had only light hands-on testing so far.
+- Undo cannot bring back a file that was replaced or deleted permanently. Undoing a copy or a new item sends it to the Recycle Bin.
+- Zip only: other archive formats, and password-protected zips, are not supported.
 - There is no separate "This PC" page; drives are shown on Home and in the sidebar.
 - Video thumbnails appear only for formats Windows itself can preview.
-- Open tabs are not restored between launches.
-- The folder watcher polls, so an external change can take a second or two to appear.
+- Sorting, hidden files and the list/thumbnail choice apply to the whole window, not per tab.
 
 ## License
 
