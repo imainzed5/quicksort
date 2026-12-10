@@ -4,6 +4,7 @@
 use std::{
     ffi::OsStr,
     fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -11,12 +12,16 @@ use std::{
         mpsc::Sender,
     },
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use eframe::egui;
 
-use crate::transfer::PasteRequest;
+use crate::{
+    settings,
+    transfer::{Outcome, PasteRequest},
+    util,
+};
 
 pub struct Entry {
     pub name: String,
@@ -30,6 +35,14 @@ pub struct Entry {
     /// For search results: the folder it was found in, relative to where
     /// the search started. Empty in a normal listing.
     pub found_in: String,
+    /// The texts of the date, type and size columns. They are written once,
+    /// here on the worker, instead of for every visible row on every frame.
+    pub modified_text: String,
+    pub type_text: String,
+    pub size_text: String,
+    /// Which cached icon and thumbnail this entry uses (see `icons`).
+    pub icon_key: String,
+    pub thumb_key: String,
 }
 
 pub enum Msg {
@@ -37,15 +50,22 @@ pub enum Msg {
     Batch(u64, Vec<Entry>),
     /// The listing finished (with an error message if it failed).
     Done(u64, Option<String>),
+    /// Something the user should know about a listing: results were cut
+    /// short, or some folders could not be read.
+    Note(u64, String),
     Drives(Vec<DriveInfo>),
     /// Item count for each sidebar place (None if it couldn't be read).
     PlaceCounts(Vec<Option<usize>>),
+    /// Usual places (Desktop, Music, ...) that don't exist on this computer.
+    PlacesMissing(Vec<PathBuf>),
     RecentFiles(Vec<RecentFile>),
     /// Remembered recent folders that no longer exist.
     GoneDirs(Vec<PathBuf>),
-    /// A copy/move/delete finished; the text goes in the status bar. The id
-    /// is the progress job to remove, if it had one.
-    OpDone(Option<u64>, String),
+    /// A delete, batch rename or undo finished; the text goes in the status
+    /// bar and the folders on screen are listed again.
+    OpDone(String),
+    /// A queued copy, move, zip or unzip finished.
+    JobDone(u64, Outcome),
     /// A paste would clash with these existing names; nothing was touched.
     /// The UI asks what to do and sends the request again with the answer.
     Conflict(u64, PasteRequest, Vec<String>),
@@ -61,6 +81,27 @@ pub enum Msg {
     TrashList(Result<Vec<trash::TrashItem>, String>),
     /// Computers on the network, or (with a server name) its shared folders.
     Network(Option<String>, Vec<String>),
+    /// Text for the status bar; nothing changed on disk.
+    Status(String),
+    /// Something finished that Ctrl+Z can take back.
+    Undoable(UndoOp),
+    /// A rename asked for by this tab worked (the new name) or did not.
+    Renamed(u64, Result<String, String>),
+    /// A new folder or file was made for this tab; its name, so the tab can
+    /// start renaming it straight away.
+    Created(u64, Result<String, String>),
+    /// Files read from the clipboard for this tab to paste, and whether they
+    /// were cut rather than copied.
+    Clipboard(u64, Vec<PathBuf>, bool),
+    /// Folders matching what is being typed in the address bar, with the
+    /// number of the request they answer.
+    Suggest(u64, Vec<PathBuf>),
+    /// The start of a file for the preview pane (None = it is not text).
+    PreviewText(PathBuf, Option<String>),
+    /// Total size and file count of a folder, for the preview pane.
+    TreeInfo(PathBuf, u64, u64),
+    /// Size of the folder at this row of this listing.
+    FolderSize(u64, usize, u64),
 }
 
 pub struct DriveInfo {
@@ -76,23 +117,73 @@ pub struct RecentFile {
     pub size: u64,
 }
 
-#[cfg(windows)]
-fn disk_space(path: &Path) -> Option<(u64, u64)> {
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetDiskFreeSpaceExW(dir: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
-    }
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
-    // SAFETY: `wide` is NUL-terminated and the three out-pointers are valid.
-    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
-    (ok != 0).then_some((total, avail))
+/// Something Ctrl+Z can take back.
+pub enum UndoOp {
+    /// Renamed or moved: (where each thing was, where it is now).
+    Moved(Vec<(PathBuf, PathBuf)>),
+    /// Created (copies, a new folder, an archive): undo sends them to the
+    /// Recycle Bin, so even this can be taken back.
+    Created(Vec<PathBuf>),
+    /// Sent to the Recycle Bin from these paths.
+    Trashed(Vec<PathBuf>),
 }
 
-#[cfg(not(windows))]
-fn disk_space(_path: &Path) -> Option<(u64, u64)> {
-    None
+impl UndoOp {
+    /// What undoing this would do, for the menu and the status bar.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Moved(pairs) => format!("Move {} item(s) back", pairs.len()),
+            Self::Created(paths) => format!("Remove {} new item(s)", paths.len()),
+            Self::Trashed(paths) => format!("Restore {} item(s) from the Recycle Bin", paths.len()),
+        }
+    }
+}
+
+/// Whether something already has this path. Unlike `Path::exists`, a path
+/// that can't be checked (no permission, share offline) counts as taken, so
+/// it is never mistaken for free and written over.
+pub fn taken(path: &Path) -> bool {
+    !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
+/// Delete a file even if it is marked read-only.
+pub fn remove_file_force(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let mut permissions = fs::symlink_metadata(path)?.permissions();
+            if !permissions.readonly() {
+                return Err(e);
+            }
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            fs::set_permissions(path, permissions)?;
+            fs::remove_file(path)
+        }
+        other => other,
+    }
+}
+
+/// Total bytes and number of files under `root`, not following links.
+/// `None` if `keep_going` said to stop.
+pub fn tree_totals(root: &Path, keep_going: &dyn Fn() -> bool) -> Option<(u64, u64)> {
+    let (mut bytes, mut files) = (0u64, 0u64);
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(reader) = fs::read_dir(&dir) else { continue };
+        for item in reader.flatten() {
+            if !keep_going() {
+                return None;
+            }
+            let Ok(md) = item.metadata() else { continue };
+            if md.is_dir() {
+                pending.push(item.path());
+            } else if !md.file_type().is_symlink() {
+                bytes += md.len();
+                files += 1;
+            }
+        }
+    }
+    Some((bytes, files))
 }
 
 fn collect_recent(dir: &Path, depth: u32, budget: &mut usize, out: &mut Vec<RecentFile>) {
@@ -152,27 +243,32 @@ pub fn spawn_home_scan(
     });
 }
 
-fn recent_dirs_file() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("QuickSort").join("recent.txt"))
+/// Find out which of the usual places don't exist here. The sidebar shows
+/// them all at once and drops the missing ones when this reports back, so the
+/// window never waits on a profile folder that lives on a slow share.
+pub fn spawn_places_check(places: Vec<PathBuf>, tx: Sender<Msg>, ctx: egui::Context) {
+    thread::spawn(move || {
+        let missing: Vec<PathBuf> = places.into_iter().filter(|p| !p.is_dir()).collect();
+        if !missing.is_empty() {
+            let _ = tx.send(Msg::PlacesMissing(missing));
+            ctx.request_repaint();
+        }
+    });
 }
 
 /// Folders visited in earlier sessions, most recent first.
 pub fn load_recent_dirs() -> Vec<PathBuf> {
-    recent_dirs_file()
+    settings::file("recent.txt")
         .and_then(|f| fs::read_to_string(f).ok())
         .map(|text| text.lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect())
         .unwrap_or_default()
 }
 
-pub fn save_recent_dirs(dirs: Vec<PathBuf>) {
-    thread::spawn(move || {
-        let Some(file) = recent_dirs_file() else { return };
-        if let Some(parent) = file.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let text: String = dirs.iter().map(|d| format!("{}\n", d.display())).collect();
-        let _ = fs::write(file, text);
-    });
+pub fn save_recent_dirs(dirs: &[PathBuf]) {
+    static SAVES: AtomicU64 = AtomicU64::new(0);
+    let Some(file) = settings::file("recent.txt") else { return };
+    let text: String = dirs.iter().map(|d| format!("{}\n", d.display())).collect();
+    settings::write_in_background(file, text, &SAVES);
 }
 
 #[cfg(windows)]
@@ -187,11 +283,10 @@ fn is_hidden(_md: &fs::Metadata, name: &str) -> bool {
     name.starts_with('.')
 }
 
-fn make_entry(item: &fs::DirEntry, found_in: String) -> Entry {
+fn make_entry(item: &fs::DirEntry, name: String, name_lower: String, found_in: String) -> Entry {
     // On Windows this metadata comes with the directory listing itself, so
     // it costs no extra disk access per file.
     let md = item.metadata().ok();
-    let name = item.file_name().to_string_lossy().into_owned();
     let path = item.path();
     let is_dir = md.as_ref().is_some_and(|m| m.is_dir());
     let ext = if is_dir {
@@ -199,11 +294,19 @@ fn make_entry(item: &fs::DirEntry, found_in: String) -> Entry {
     } else {
         path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
     };
+    let size = md.as_ref().map_or(0, |m| m.len());
+    let modified = md.as_ref().and_then(|m| m.modified().ok());
+    let stamp = modified.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
     Entry {
-        name_lower: name.to_lowercase(),
         hidden: md.as_ref().is_some_and(|m| is_hidden(m, &name)),
-        size: md.as_ref().map_or(0, |m| m.len()),
-        modified: md.as_ref().and_then(|m| m.modified().ok()),
+        modified_text: util::format_time(modified),
+        type_text: util::type_label(is_dir, &ext),
+        size_text: if is_dir { String::new() } else { util::human_size(size) },
+        icon_key: crate::icons::icon_key(is_dir, &ext, &path),
+        thumb_key: crate::icons::thumb_key(&path, stamp),
+        name_lower,
+        size,
+        modified,
         name,
         path,
         ext,
@@ -211,6 +314,10 @@ fn make_entry(item: &fs::DirEntry, found_in: String) -> Entry {
         found_in,
     }
 }
+
+/// A search stops collecting at this many matches: more than anyone will
+/// scroll through, and each one costs memory.
+pub const SEARCH_CAP: usize = 10_000;
 
 /// Search `root` and everything under it for names containing `query`
 /// (already lower-case). Results stream back exactly like a folder listing,
@@ -227,9 +334,14 @@ pub fn spawn_search(
         let mut batch = Vec::new();
         let mut last_flush = Instant::now();
         let mut pending = vec![root.clone()];
-        while let Some(dir) = pending.pop() {
-            let Ok(reader) = fs::read_dir(&dir) else { continue };
+        let (mut found, mut unreadable) = (0usize, 0usize);
+        'walk: while let Some(dir) = pending.pop() {
+            let Ok(reader) = fs::read_dir(&dir) else {
+                unreadable += 1;
+                continue;
+            };
             let found_in = dir.strip_prefix(&root).map(|p| p.display().to_string()).unwrap_or_default();
+            let shown = if found_in.is_empty() { ".".to_owned() } else { found_in };
             for item in reader.flatten() {
                 if live.load(Ordering::Relaxed) != generation {
                     return;
@@ -239,19 +351,36 @@ pub fn spawn_search(
                 if item.file_type().is_ok_and(|t| t.is_dir()) {
                     pending.push(item.path());
                 }
-                if item.file_name().to_string_lossy().to_lowercase().contains(&query) {
-                    let shown = if found_in.is_empty() { ".".to_owned() } else { found_in.clone() };
-                    batch.push(make_entry(&item, shown));
+                let name = item.file_name().to_string_lossy().into_owned();
+                let lower = name.to_lowercase();
+                if lower.contains(&query) {
+                    batch.push(make_entry(&item, name, lower, shown.clone()));
+                    found += 1;
+                    if found >= SEARCH_CAP {
+                        break 'walk;
+                    }
                 }
-            }
-            if !batch.is_empty() && last_flush.elapsed() > Duration::from_millis(80) {
-                let _ = tx.send(Msg::Batch(generation, std::mem::take(&mut batch)));
-                ctx.request_repaint();
-                last_flush = Instant::now();
+                // Inside the loop, so one enormous folder still shows its
+                // matches as they are found.
+                if !batch.is_empty() && last_flush.elapsed() > Duration::from_millis(80) {
+                    let _ = tx.send(Msg::Batch(generation, std::mem::take(&mut batch)));
+                    ctx.request_repaint();
+                    last_flush = Instant::now();
+                }
             }
         }
         if !batch.is_empty() {
             let _ = tx.send(Msg::Batch(generation, batch));
+        }
+        let mut notes = Vec::new();
+        if found >= SEARCH_CAP {
+            notes.push(format!("showing the first {SEARCH_CAP} matches"));
+        }
+        if unreadable > 0 {
+            notes.push(format!("{unreadable} folder(s) could not be read"));
+        }
+        if !notes.is_empty() {
+            let _ = tx.send(Msg::Note(generation, notes.join(" · ")));
         }
         let _ = tx.send(Msg::Done(generation, None));
         ctx.request_repaint();
@@ -298,7 +427,9 @@ pub fn spawn_load(path: PathBuf, generation: u64, live: Arc<AtomicU64>, tx: Send
             if live.load(Ordering::Relaxed) != generation {
                 return;
             }
-            batch.push(make_entry(&item, String::new()));
+            let name = item.file_name().to_string_lossy().into_owned();
+            let lower = name.to_lowercase();
+            batch.push(make_entry(&item, name, lower, String::new()));
 
             if batch.len() >= 4000 || last_flush.elapsed() > Duration::from_millis(60) {
                 let _ = tx.send(Msg::Batch(generation, std::mem::take(&mut batch)));
@@ -313,15 +444,107 @@ pub fn spawn_load(path: PathBuf, generation: u64, live: Arc<AtomicU64>, tx: Send
     });
 }
 
-/// Probing drive letters can hang for seconds on a dead network drive, so it
-/// never happens on the UI thread.
+/// Work out how big each folder of a listing is, one after the other, and
+/// report each as it is known. Stops when the tab moves on.
+pub fn spawn_folder_sizes(
+    folders: Vec<(usize, PathBuf)>,
+    generation: u64,
+    live: Arc<AtomicU64>,
+    tx: Sender<Msg>,
+    ctx: egui::Context,
+) {
+    thread::spawn(move || {
+        let keep_going = || live.load(Ordering::Relaxed) == generation;
+        let mut last_paint = Instant::now();
+        for (row, path) in folders {
+            let Some((bytes, _)) = tree_totals(&path, &keep_going) else { return };
+            if tx.send(Msg::FolderSize(generation, row, bytes)).is_err() {
+                return;
+            }
+            if last_paint.elapsed() > Duration::from_millis(120) {
+                ctx.request_repaint();
+                last_paint = Instant::now();
+            }
+        }
+        ctx.request_repaint();
+    });
+}
+
+/// Size and file count of one folder for the preview pane. `wanted` holds
+/// the number of the newest request; an older one gives up.
+pub fn spawn_tree_info(path: PathBuf, request: u64, wanted: Arc<AtomicU64>, tx: Sender<Msg>, ctx: egui::Context) {
+    thread::spawn(move || {
+        let keep_going = || wanted.load(Ordering::Relaxed) == request;
+        if let Some((bytes, files)) = tree_totals(&path, &keep_going) {
+            let _ = tx.send(Msg::TreeInfo(path, bytes, files));
+            ctx.request_repaint();
+        }
+    });
+}
+
+/// Read the start of a file for the preview pane, if it looks like text.
+pub fn spawn_preview_text(path: PathBuf, tx: Sender<Msg>, ctx: egui::Context) {
+    const LIMIT: u64 = 48 * 1024;
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let text = fs::File::open(&path)
+            .and_then(|file| file.take(LIMIT).read_to_end(&mut bytes))
+            .ok()
+            // A zero byte is the classic sign of a file that is not text.
+            .filter(|_| !bytes.contains(&0))
+            .map(|_| {
+                let mut text = String::from_utf8_lossy(&bytes).into_owned();
+                if bytes.len() as u64 == LIMIT {
+                    text.push_str("\n…");
+                }
+                text
+            });
+        let _ = tx.send(Msg::PreviewText(path, text));
+        ctx.request_repaint();
+    });
+}
+
+/// Folders that complete what is being typed in the address bar: for
+/// "C:\Us" the folders in C:\ whose names start with "us".
+pub fn spawn_suggest(typed: String, request: u64, tx: Sender<Msg>, ctx: egui::Context) {
+    thread::spawn(move || {
+        let path = PathBuf::from(&typed);
+        let (dir, prefix) = if typed.ends_with(['\\', '/']) {
+            (path, String::new())
+        } else {
+            let Some(parent) = path.parent() else { return };
+            let prefix = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            (parent.to_path_buf(), prefix)
+        };
+        if !dir.is_absolute() {
+            return;
+        }
+        let Ok(reader) = fs::read_dir(&dir) else { return };
+        let mut found: Vec<PathBuf> = reader
+            .flatten()
+            .take(20_000)
+            .filter(|item| item.file_type().is_ok_and(|t| t.is_dir()))
+            .filter(|item| item.file_name().to_string_lossy().to_lowercase().starts_with(&prefix))
+            .map(|item| item.path())
+            .collect();
+        found.sort_by(|a, b| {
+            util::natural_cmp(&a.to_string_lossy().to_lowercase(), &b.to_string_lossy().to_lowercase())
+        });
+        found.truncate(10);
+        let _ = tx.send(Msg::Suggest(request, found));
+        ctx.request_repaint();
+    });
+}
+
+/// Every drive Windows knows about, with its size. Asking for a drive's free
+/// space can hang for seconds on a dead network drive, so it never happens
+/// on the UI thread.
 pub fn spawn_drive_scan(tx: Sender<Msg>, ctx: egui::Context) {
     thread::spawn(move || {
-        let drives: Vec<DriveInfo> = (b'A'..=b'Z')
-            .map(|letter| PathBuf::from(format!("{}:\\", letter as char)))
-            .filter(|p| p.exists())
+        let drives: Vec<DriveInfo> = crate::win::logical_drives()
+            .into_iter()
             .map(|path| {
-                let (total, free) = disk_space(&path).unwrap_or((0, 0));
+                let (total, free) = crate::win::disk_space(&path).unwrap_or((0, 0));
                 DriveInfo { path, total, free }
             })
             .collect();
@@ -334,65 +557,277 @@ pub fn spawn_drive_scan(tx: Sender<Msg>, ctx: egui::Context) {
 /// "report.txt" -> "report (2).txt" -> "report (3).txt" ...
 pub fn unique_dest(dir: &Path, name: &OsStr) -> PathBuf {
     let first = dir.join(name);
-    if !first.exists() {
+    if !taken(&first) {
         return first;
     }
     let as_path = Path::new(name);
     let stem = as_path.file_stem().unwrap_or(name).to_string_lossy().into_owned();
     let ext = as_path.extension().map(|e| e.to_string_lossy().into_owned());
-    for n in 2.. {
-        let candidate = match &ext {
-            Some(ext) => dir.join(format!("{stem} ({n}).{ext}")),
-            None => dir.join(format!("{stem} ({n})")),
-        };
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    unreachable!()
+    let numbered = |n: u32| match &ext {
+        Some(ext) => dir.join(format!("{stem} ({n}).{ext}")),
+        None => dir.join(format!("{stem} ({n})")),
+    };
+    // If nothing in the folder can be checked at all, give up counting; the
+    // caller then gets a proper error when it tries to write.
+    (2..10_000).map(numbered).find(|candidate| !taken(candidate)).unwrap_or_else(|| numbered(10_000))
 }
 
 pub fn spawn_trash(paths: Vec<PathBuf>, tx: Sender<Msg>, ctx: egui::Context) {
     thread::spawn(move || {
         let text = match trash::delete_all(&paths) {
-            Ok(()) => format!("Moved {} item(s) to the Recycle Bin", paths.len()),
+            Ok(()) => {
+                let count = paths.len();
+                let _ = tx.send(Msg::Undoable(UndoOp::Trashed(paths)));
+                format!("Moved {count} item(s) to the Recycle Bin")
+            }
             Err(e) => format!("Delete failed: {e}"),
         };
-        let _ = tx.send(Msg::OpDone(None, text));
+        let _ = tx.send(Msg::OpDone(text));
         ctx.request_repaint();
     });
 }
 
-/// What the folder watcher should keep an eye on: a folder and the id of the
-/// listing currently showing it. `None` while there is nothing to watch.
-pub type Watched = Arc<std::sync::Mutex<Option<(PathBuf, u64)>>>;
-
-/// Notice when the folder on screen changes on disk (something was added,
-/// removed or renamed by any program) so the list can refresh by itself.
-/// It checks the folder's own "modified" stamp about once a second, which
-/// costs one tiny query and nothing at all on the UI thread.
-pub fn spawn_watcher(watched: Watched, tx: Sender<Msg>, ctx: egui::Context) {
+/// Delete for good, skipping the Recycle Bin. Carries on past anything that
+/// can't be deleted and says how many were left.
+pub fn spawn_delete_forever(paths: Vec<PathBuf>, tx: Sender<Msg>, ctx: egui::Context) {
     thread::spawn(move || {
-        let mut last: Option<(u64, Option<SystemTime>)> = None;
-        loop {
-            thread::sleep(Duration::from_millis(1200));
-            let Some((path, generation)) = watched.lock().ok().and_then(|w| w.clone()) else {
-                last = None;
-                continue;
+        let mut first_error = None;
+        let mut failed = 0;
+        for path in &paths {
+            let result = match fs::symlink_metadata(path) {
+                Ok(md) if md.is_dir() => fs::remove_dir_all(path),
+                // A link to a folder is removed as a link, leaving its target alone.
+                Ok(md) if md.file_type().is_symlink() => fs::remove_dir(path).or_else(|_| remove_file_force(path)),
+                Ok(_) => remove_file_force(path),
+                Err(e) => Err(e),
             };
-            let stamp = fs::metadata(&path).and_then(|m| m.modified()).ok();
-            match last {
-                Some((seen, old)) if seen == generation => {
-                    if old != stamp {
-                        if tx.send(Msg::DirChanged(generation)).is_err() {
-                            return;
+            if let Err(e) = result {
+                failed += 1;
+                first_error.get_or_insert_with(|| format!("{}: {e}", path.display()));
+            }
+        }
+        let done = paths.len() - failed;
+        let text = match first_error {
+            None => format!("Permanently deleted {done} item(s)"),
+            Some(e) => format!("Permanently deleted {done} of {} — could not delete {e}", paths.len()),
+        };
+        let _ = tx.send(Msg::OpDone(text));
+        ctx.request_repaint();
+    });
+}
+
+/// Rename one file or folder, refusing to land on a name that is in use.
+pub fn spawn_rename(from: PathBuf, to: PathBuf, tab_id: u64, tx: Sender<Msg>, ctx: egui::Context) {
+    thread::spawn(move || {
+        let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let result = match rename_checked(&from, &to) {
+            Ok(()) => {
+                let _ = tx.send(Msg::Undoable(UndoOp::Moved(vec![(from, to)])));
+                Ok(name)
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(format!("\"{name}\" already exists")),
+            Err(e) => Err(format!("Rename failed: {e}")),
+        };
+        let _ = tx.send(Msg::Renamed(tab_id, result));
+        ctx.request_repaint();
+    });
+}
+
+/// Rename `from` to `to` unless something else already has that name.
+/// Changing only the capitals of a name is fine.
+pub(crate) fn rename_checked(from: &Path, to: &Path) -> io::Result<()> {
+    let same_item = from.parent() == to.parent()
+        && from.file_name().zip(to.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    if !same_item && taken(to) {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "that name is already in use"));
+    }
+    fs::rename(from, to)
+}
+
+/// Rename many things in one go: (current path, new path) pairs.
+pub fn spawn_batch_rename(pairs: Vec<(PathBuf, PathBuf)>, tx: Sender<Msg>, ctx: egui::Context) {
+    thread::spawn(move || {
+        let total = pairs.len();
+        let mut done = Vec::new();
+        let mut first_error = None;
+        for (from, to) in pairs {
+            match rename_checked(&from, &to) {
+                Ok(()) => done.push((from, to)),
+                Err(e) => {
+                    first_error.get_or_insert_with(|| format!("{}: {e}", from.display()));
+                }
+            }
+        }
+        let text = match first_error {
+            None => format!("Renamed {} item(s)", done.len()),
+            Some(e) => format!("Renamed {} of {total} — could not rename {e}", done.len()),
+        };
+        if !done.is_empty() {
+            let _ = tx.send(Msg::Undoable(UndoOp::Moved(done)));
+        }
+        let _ = tx.send(Msg::OpDone(text));
+        ctx.request_repaint();
+    });
+}
+
+/// Make "New folder" or "New file.txt" in `dir` under a name that is free.
+pub fn spawn_create(dir: PathBuf, folder: bool, tab_id: u64, tx: Sender<Msg>, ctx: egui::Context) {
+    thread::spawn(move || {
+        let target = unique_dest(&dir, OsStr::new(if folder { "New folder" } else { "New file.txt" }));
+        let made = if folder {
+            fs::create_dir(&target)
+        } else {
+            // `create_new` never truncates something that appeared meanwhile.
+            fs::File::options().write(true).create_new(true).open(&target).map(|_| ())
+        };
+        let result = match made {
+            Ok(()) => {
+                let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let _ = tx.send(Msg::Undoable(UndoOp::Created(vec![target])));
+                Ok(name)
+            }
+            Err(e) => Err(format!("Could not create {}: {e}", if folder { "the folder" } else { "the file" })),
+        };
+        let _ = tx.send(Msg::Created(tab_id, result));
+        ctx.request_repaint();
+    });
+}
+
+/// Take back the last thing done (see `UndoOp`).
+pub fn spawn_undo(op: UndoOp, tx: Sender<Msg>, ctx: egui::Context) {
+    thread::spawn(move || {
+        let text = match op {
+            UndoOp::Moved(pairs) => {
+                let total = pairs.len();
+                let mut back = 0;
+                let mut first_error = None;
+                // Newest first, in case one move depended on an earlier one.
+                for (original, now) in pairs.iter().rev() {
+                    let result = if taken(original) && !original.eq(now) && !same_item_other_case(original, now) {
+                        Err(io::Error::other("something else has that name now"))
+                    } else {
+                        crate::transfer::move_path(now, original)
+                    };
+                    match result {
+                        Ok(()) => back += 1,
+                        Err(e) => {
+                            first_error.get_or_insert_with(|| format!("{}: {e}", now.display()));
                         }
-                        ctx.request_repaint();
                     }
                 }
-                _ => {}
+                match first_error {
+                    None => format!("Undo: moved {back} item(s) back"),
+                    Some(e) => format!("Undo: moved {back} of {total} back — {e}"),
+                }
             }
-            last = Some((generation, stamp));
+            UndoOp::Created(paths) => {
+                let existing: Vec<&PathBuf> = paths.iter().filter(|p| taken(p)).collect();
+                match trash::delete_all(&existing) {
+                    Ok(()) => format!("Undo: sent {} new item(s) to the Recycle Bin", existing.len()),
+                    Err(e) => format!("Undo failed: {e}"),
+                }
+            }
+            UndoOp::Trashed(paths) => match restore_from_bin(&paths) {
+                Ok(count) => format!("Undo: restored {count} item(s) from the Recycle Bin"),
+                Err(e) => format!("Undo failed: {e}"),
+            },
+        };
+        let _ = tx.send(Msg::OpDone(text));
+        ctx.request_repaint();
+    });
+}
+
+fn same_item_other_case(a: &Path, b: &Path) -> bool {
+    a.parent() == b.parent() && a.file_name().zip(b.file_name()).is_some_and(|(x, y)| x.eq_ignore_ascii_case(y))
+}
+
+/// Put back the most recently deleted item for each of `paths`.
+fn restore_from_bin(paths: &[PathBuf]) -> Result<usize, String> {
+    let items = trash::os_limited::list().map_err(|e| e.to_string())?;
+    let picked: Vec<trash::TrashItem> = paths
+        .iter()
+        .filter_map(|path| items.iter().filter(|item| item.original_path() == *path).max_by_key(|item| item.time_deleted))
+        .cloned()
+        .collect();
+    if picked.is_empty() {
+        return Err("the items are no longer in the Recycle Bin".to_owned());
+    }
+    let count = picked.len();
+    trash::os_limited::restore_all(picked).map_err(|e| e.to_string())?;
+    Ok(count)
+}
+
+/// Put files on the Windows clipboard. Another program may be holding the
+/// clipboard, which makes this wait a moment, so it is not done on the UI
+/// thread.
+pub fn spawn_clipboard_set(paths: Vec<PathBuf>, cut: bool, tx: Sender<Msg>, ctx: egui::Context) {
+    thread::spawn(move || {
+        let text = if crate::win::clipboard_set_files(&paths, cut) {
+            format!("{} {} item(s)", if cut { "Cut" } else { "Copied" }, paths.len())
+        } else {
+            "Could not use the clipboard (another program is holding it)".to_owned()
+        };
+        let _ = tx.send(Msg::Status(text));
+        ctx.request_repaint();
+    });
+}
+
+/// Read the files on the Windows clipboard for `tab_id` to paste.
+pub fn spawn_clipboard_get(tab_id: u64, tx: Sender<Msg>, ctx: egui::Context) {
+    thread::spawn(move || {
+        let Some((sources, cut)) = crate::win::clipboard_get_files() else { return };
+        if cut {
+            // Once moved, the files are no longer where the clipboard says.
+            crate::win::clipboard_clear();
+        }
+        let _ = tx.send(Msg::Clipboard(tab_id, sources, cut));
+        ctx.request_repaint();
+    });
+}
+
+/// Open a file with whatever program Windows uses for it. Starting a program
+/// can take a moment (and a broken file association much longer).
+pub fn spawn_open(path: PathBuf, tx: Sender<Msg>, ctx: egui::Context) {
+    thread::spawn(move || {
+        if let Err(e) = open::that_detached(&path) {
+            let _ = tx.send(Msg::Status(format!("Could not open {}: {e}", path.display())));
+            ctx.request_repaint();
+        }
+    });
+}
+
+/// Show `target` selected in Windows Explorer, or just open `folder` there.
+pub fn spawn_reveal(target: Option<PathBuf>, folder: PathBuf, tx: Sender<Msg>, ctx: egui::Context) {
+    thread::spawn(move || {
+        let mut cmd = std::process::Command::new("explorer");
+        match target {
+            Some(p) => cmd.arg(format!("/select,{}", p.display())),
+            None => cmd.arg(&folder),
+        };
+        if let Err(e) = cmd.spawn() {
+            let _ = tx.send(Msg::Status(format!("Could not start Windows Explorer: {e}")));
+            ctx.request_repaint();
+        }
+    });
+}
+
+/// Open a terminal in `dir`: Windows Terminal if it is installed, otherwise
+/// a PowerShell window.
+pub fn spawn_terminal(dir: PathBuf, tx: Sender<Msg>, ctx: egui::Context) {
+    thread::spawn(move || {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x10;
+        if std::process::Command::new("wt.exe").arg("-d").arg(&dir).spawn().is_ok() {
+            return;
+        }
+        let fallback = std::process::Command::new("powershell.exe")
+            .arg("-NoExit")
+            .current_dir(&dir)
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn();
+        if let Err(e) = fallback {
+            let _ = tx.send(Msg::Status(format!("Could not open a terminal: {e}")));
+            ctx.request_repaint();
         }
     });
 }
@@ -420,7 +855,7 @@ pub fn spawn_trash_action(items: Vec<trash::TrashItem>, purge: bool, tx: Sender<
             (Err(e), true) => format!("Could not delete: {e}"),
             (Err(e), false) => format!("Could not restore: {e}"),
         };
-        let _ = tx.send(Msg::OpDone(None, text));
+        let _ = tx.send(Msg::OpDone(text));
         let _ = tx.send(Msg::TrashList(trash::os_limited::list().map_err(|e| e.to_string())));
         ctx.request_repaint();
     });
@@ -440,4 +875,5 @@ pub fn spawn_network_scan(server: Option<String>, tx: Sender<Msg>, ctx: egui::Co
 }
 
 #[cfg(test)]
-#[path = "fsops_tests.rs"]mod tests;
+#[path = "fsops_tests.rs"]
+mod tests;

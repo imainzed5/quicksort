@@ -104,16 +104,171 @@ fn recent_scan_skips_hidden_and_sorts_newest_first() {
     assert_eq!(files[0].size, 2);
 }
 
+/// The next message from a worker.
+fn next(rx: &mpsc::Receiver<Msg>) -> Msg {
+    rx.recv_timeout(Duration::from_secs(20)).expect("the worker did not answer")
+}
+
 #[test]
-fn delete_goes_to_recycle_bin() {
+fn delete_goes_to_recycle_bin_and_undo_brings_it_back() {
     let t = TempDir::new("trash");
-    let file = t.0.join("quicksort-delete-test.txt");
+    let file = t.0.join(format!("quicksort-delete-test-{}.txt", std::process::id()));
     fs::write(&file, "bye").unwrap();
     let (tx, rx) = mpsc::channel();
-    spawn_trash(vec![file.clone()], tx, egui::Context::default());
-    let Ok(Msg::OpDone(None, text)) = rx.recv_timeout(Duration::from_secs(20)) else { panic!("no OpDone") };
+    spawn_trash(vec![file.clone()], tx.clone(), egui::Context::default());
+    let Msg::Undoable(undo) = next(&rx) else { panic!("a delete can be undone") };
+    let Msg::OpDone(text) = next(&rx) else { panic!("no OpDone") };
     assert!(text.starts_with("Moved 1 item"), "{text}");
     assert!(!file.exists());
+
+    spawn_undo(undo, tx.clone(), egui::Context::default());
+    let Msg::OpDone(text) = next(&rx) else { panic!("no OpDone") };
+    assert_eq!(text, "Undo: restored 1 item(s) from the Recycle Bin");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "bye");
+
+    // Nothing of this test may stay behind in the user's Recycle Bin.
+    let left: Vec<_> =
+        trash::os_limited::list().unwrap().into_iter().filter(|item| item.original_path() == file).collect();
+    assert!(left.is_empty(), "the test file is still in the Recycle Bin");
+}
+
+#[test]
+fn delete_forever_skips_the_recycle_bin_and_reports_what_it_could_not_delete() {
+    let t = TempDir::new("forever");
+    fs::create_dir_all(t.0.join("d/sub")).unwrap();
+    fs::write(t.0.join("d/sub/x.txt"), "x").unwrap();
+    fs::write(t.0.join("locked.txt"), "x").unwrap();
+    let mut permissions = fs::metadata(t.0.join("locked.txt")).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(t.0.join("locked.txt"), permissions).unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let paths = vec![t.0.join("d"), t.0.join("locked.txt"), t.0.join("never-existed.txt")];
+    spawn_delete_forever(paths, tx, egui::Context::default());
+    let Msg::OpDone(text) = next(&rx) else { panic!("no OpDone") };
+    assert!(text.starts_with("Permanently deleted 2 of 3"), "{text}");
+    assert!(text.contains("never-existed.txt"), "{text}");
+    assert!(!t.0.join("d").exists() && !t.0.join("locked.txt").exists());
+}
+
+/// The names in a folder exactly as they are spelled on disk.
+fn spelled(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir).unwrap().map(|item| item.unwrap().file_name().to_string_lossy().into_owned()).collect()
+}
+
+#[test]
+fn rename_refuses_a_name_in_use_but_allows_new_capitals() {
+    let t = TempDir::new("rename");
+    fs::write(t.0.join("a.txt"), "a").unwrap();
+    fs::write(t.0.join("b.txt"), "b").unwrap();
+    let (tx, rx) = mpsc::channel();
+
+    spawn_rename(t.0.join("a.txt"), t.0.join("b.txt"), 5, tx.clone(), egui::Context::default());
+    let Msg::Renamed(5, Err(problem)) = next(&rx) else { panic!("the clash must be refused") };
+    assert_eq!(problem, "\"b.txt\" already exists");
+    assert_eq!(fs::read_to_string(t.0.join("b.txt")).unwrap(), "b");
+
+    spawn_rename(t.0.join("a.txt"), t.0.join("A.TXT"), 5, tx.clone(), egui::Context::default());
+    let Msg::Undoable(undo) = next(&rx) else { panic!("a rename can be undone") };
+    let Msg::Renamed(5, Ok(name)) = next(&rx) else { panic!("changing capitals is fine") };
+    assert_eq!(name, "A.TXT");
+    assert!(spelled(&t.0).contains(&"A.TXT".to_owned()), "{:?}", spelled(&t.0));
+
+    spawn_undo(undo, tx, egui::Context::default());
+    let Msg::OpDone(text) = next(&rx) else { panic!("no OpDone") };
+    assert_eq!(text, "Undo: moved 1 item(s) back");
+    assert!(spelled(&t.0).contains(&"a.txt".to_owned()), "{:?}", spelled(&t.0));
+}
+
+#[test]
+fn batch_rename_does_what_it_can_and_says_what_it_could_not() {
+    let t = TempDir::new("batch");
+    for name in ["1.txt", "2.txt", "taken.txt"] {
+        fs::write(t.0.join(name), name).unwrap();
+    }
+    let pairs = vec![(t.0.join("1.txt"), t.0.join("one.txt")), (t.0.join("2.txt"), t.0.join("taken.txt"))];
+    let (tx, rx) = mpsc::channel();
+    spawn_batch_rename(pairs, tx, egui::Context::default());
+    let Msg::Undoable(UndoOp::Moved(done)) = next(&rx) else { panic!("no undo") };
+    assert_eq!(done, [(t.0.join("1.txt"), t.0.join("one.txt"))]);
+    let Msg::OpDone(text) = next(&rx) else { panic!("no OpDone") };
+    assert!(text.starts_with("Renamed 1 of 2"), "{text}");
+    assert_eq!(fs::read_to_string(t.0.join("taken.txt")).unwrap(), "taken.txt");
+    assert!(t.0.join("2.txt").exists());
+}
+
+#[test]
+fn new_items_get_a_free_name() {
+    let t = TempDir::new("create");
+    let (tx, rx) = mpsc::channel();
+    for (folder, expected) in
+        [(true, "New folder"), (true, "New folder (2)"), (false, "New file.txt"), (false, "New file (2).txt")]
+    {
+        spawn_create(t.0.clone(), folder, 3, tx.clone(), egui::Context::default());
+        let Msg::Undoable(UndoOp::Created(made)) = next(&rx) else { panic!("no undo") };
+        assert_eq!(made, [t.0.join(expected)]);
+        let Msg::Created(3, Ok(name)) = next(&rx) else { panic!("not created") };
+        assert_eq!(name, expected);
+        assert_eq!(t.0.join(expected).is_dir(), folder);
+    }
+}
+
+#[test]
+fn a_path_that_cannot_be_checked_counts_as_taken() {
+    let t = TempDir::new("taken");
+    assert!(!taken(&t.0.join("free.txt")));
+    fs::write(t.0.join("here.txt"), "").unwrap();
+    assert!(taken(&t.0.join("here.txt")));
+    // A name Windows can't even look up is not "free to write to".
+    assert!(taken(&t.0.join("bad\0name")));
+}
+
+#[test]
+fn tree_totals_adds_up_and_can_be_stopped() {
+    let t = TempDir::new("totals");
+    fs::create_dir_all(t.0.join("a/b")).unwrap();
+    fs::write(t.0.join("top.bin"), vec![0u8; 100]).unwrap();
+    fs::write(t.0.join("a/b/deep.bin"), vec![0u8; 23]).unwrap();
+    assert_eq!(tree_totals(&t.0, &|| true), Some((123, 2)));
+    assert_eq!(tree_totals(&t.0, &|| false), None);
+
+    let (tx, rx) = mpsc::channel();
+    let folders = vec![(4, t.0.join("a")), (9, t.0.clone())];
+    spawn_folder_sizes(folders, 6, Arc::new(AtomicU64::new(6)), tx, egui::Context::default());
+    let Msg::FolderSize(6, 4, 23) = next(&rx) else { panic!("wrong size for the first folder") };
+    let Msg::FolderSize(6, 9, 123) = next(&rx) else { panic!("wrong size for the second folder") };
+}
+
+#[test]
+fn address_bar_suggestions_complete_folder_names() {
+    let t = TempDir::new("suggest");
+    for name in ["Photos 10", "photos 2", "Other"] {
+        fs::create_dir(t.0.join(name)).unwrap();
+    }
+    fs::write(t.0.join("photos.txt"), "").unwrap();
+    let (tx, rx) = mpsc::channel();
+    let typed = t.0.join("pho").display().to_string();
+    spawn_suggest(typed, 12, tx.clone(), egui::Context::default());
+    let Msg::Suggest(12, found) = next(&rx) else { panic!("no suggestions") };
+    // Folders only, whatever the capitals, numbers in counting order.
+    assert_eq!(found, [t.0.join("photos 2"), t.0.join("Photos 10")]);
+
+    spawn_suggest(format!("{}\\", t.0.display()), 13, tx, egui::Context::default());
+    let Msg::Suggest(13, all) = next(&rx) else { panic!("no suggestions") };
+    assert_eq!(all.len(), 3);
+}
+
+#[test]
+fn preview_shows_text_and_declines_anything_else() {
+    let t = TempDir::new("preview");
+    fs::write(t.0.join("notes.txt"), "hello\nworld").unwrap();
+    fs::write(t.0.join("blob.bin"), [1u8, 0, 2, 0]).unwrap();
+    let (tx, rx) = mpsc::channel();
+    spawn_preview_text(t.0.join("notes.txt"), tx.clone(), egui::Context::default());
+    let Msg::PreviewText(_, Some(text)) = next(&rx) else { panic!("text should preview") };
+    assert_eq!(text, "hello\nworld");
+    spawn_preview_text(t.0.join("blob.bin"), tx, egui::Context::default());
+    let Msg::PreviewText(_, None) = next(&rx) else { panic!("binary data is not text") };
 }
 
 #[cfg(windows)]
