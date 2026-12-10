@@ -34,21 +34,64 @@ use windows::{
 };
 
 /// COM set up for the current thread, torn down again on drop.
-pub struct ComInit;
+pub struct ComInit {
+    /// Whether our own set-up call succeeded. If the thread was already set
+    /// up differently by someone else, it failed, and then the matching
+    /// tear-down is not ours to make.
+    ours: bool,
+}
 impl ComInit {
     pub fn new() -> Self {
         // SAFETY: paired with CoUninitialize in Drop on the same thread.
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
-        Self
+        let ours = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        Self { ours }
     }
 }
 impl Drop for ComInit {
     fn drop(&mut self) {
-        // SAFETY: see `new`.
-        unsafe { CoUninitialize() };
+        if self.ours {
+            // SAFETY: see `new`.
+            unsafe { CoUninitialize() };
+        }
     }
+}
+
+/// Keep this thread's windows alive until they have all closed. Shell
+/// commands open windows that belong to the thread that asked for them
+/// (confirmations, Properties, Open with), and those need their messages
+/// delivered for as long as the user keeps them open.
+fn pump_until_windows_close() {
+    let settle = Instant::now() + Duration::from_millis(1500);
+    // SAFETY: an ordinary message loop for the current thread.
+    unsafe {
+        loop {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if Instant::now() > settle && !this_thread_has_a_window_open() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+}
+
+/// Open the Windows Properties window (`verb` "properties") or the "Open
+/// with" chooser ("openas") for `path`, on a thread of its own. Both load
+/// other programs' shell add-ons, the classic cause of a frozen Explorer, so
+/// they are kept away from the window's own thread. `failed` is called if
+/// Windows refuses.
+pub fn spawn_verb(path: PathBuf, verb: &'static str, failed: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(move || {
+        let _com = ComInit::new();
+        if crate::win::shell_verb(&path, verb) {
+            pump_until_windows_close();
+        } else {
+            failed();
+        }
+    });
 }
 
 /// The shell's own identifier for a path, freed on drop.
@@ -191,18 +234,7 @@ pub fn run_shell_menu(paths: &[PathBuf]) -> bool {
 
                 // Commands may open windows that live on this thread
                 // (confirmations, Properties). Keep it alive until they close.
-                let settle = Instant::now() + Duration::from_millis(1500);
-                loop {
-                    let mut msg = MSG::default();
-                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                        let _ = TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                    if Instant::now() > settle && !this_thread_has_a_window_open() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(15));
-                }
+                pump_until_windows_close();
             }
             let _ = DestroyMenu(hmenu);
         }
@@ -263,6 +295,22 @@ pub struct Pixels {
 /// Needs COM on the calling thread (`ComInit`). Can be slow; never call it
 /// from the UI thread.
 pub fn load_image(path: &Path, size: i32, icon_only: bool) -> Option<Pixels> {
+    let mut pixels = load_image_once(path, size, icon_only);
+    // In a program that has only just started, Windows now and then refuses
+    // a request while it is still setting its icon machinery up (seen when
+    // several threads ask at the same moment). Ask again before giving up
+    // on a file that is plainly there.
+    for pause in [60, 250] {
+        if pixels.is_some() || std::fs::symlink_metadata(path).is_err() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(pause));
+        pixels = load_image_once(path, size, icon_only);
+    }
+    pixels
+}
+
+fn load_image_once(path: &Path, size: i32, icon_only: bool) -> Option<Pixels> {
     let wide = crate::win::wide(path);
     // SAFETY: the string outlives the call; the bitmap is deleted before returning.
     unsafe {
@@ -369,6 +417,28 @@ mod tests {
         let middle = (picture.height / 2 * picture.width + picture.width / 2) * 4;
         let p = &picture.rgba[middle..middle + 4];
         assert!(p[0] > 200 && p[1] < 60 && p[2] < 60 && p[3] == 255, "middle pixel is {p:?}, expected red");
+    }
+
+    #[test]
+    fn icons_load_from_several_threads_at_once() {
+        // The icon cache has more than one worker; in a process that has
+        // not touched the shell yet they all start at the same moment.
+        let files = [temp_file("a.zip", b"PK"), temp_file("b.txt", b"x"), temp_file("c.bin", b"x")];
+        let folder = files[0].parent().unwrap().to_path_buf();
+        let workers: Vec<_> = files
+            .into_iter()
+            .chain([folder])
+            .map(|path| {
+                std::thread::spawn(move || {
+                    let _com = ComInit::new();
+                    (load_image(&path, 32, true).is_some(), path)
+                })
+            })
+            .collect();
+        for worker in workers {
+            let (loaded, path) = worker.join().unwrap();
+            assert!(loaded, "no icon for {}", path.display());
+        }
     }
 
     #[test]
