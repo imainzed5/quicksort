@@ -382,7 +382,7 @@ impl App {
                 Some(servers) => {
                     for server in servers {
                         let is_open = net.open_server.as_deref() == Some(server.as_str());
-                        if ui.selectable_label(is_open, format!("🖥  {server}")).clicked() {
+                        if ui.selectable_label(is_open, with_icon(ui, glyph::DESKTOP, server)).clicked() {
                             ask_shares = Some(server.clone());
                         }
                         if is_open {
@@ -395,7 +395,7 @@ impl App {
                                 }
                                 Some(shares) => {
                                     for share in shares {
-                                        if ui.selectable_label(false, format!("📁  {share}")).clicked() {
+                                        if ui.selectable_label(false, with_icon(ui, glyph::FOLDER, share)).clicked() {
                                             actions.push(Action::Go(PathBuf::from(share)));
                                         }
                                     }
@@ -415,6 +415,15 @@ impl App {
             self.network = None;
         }
     }
+}
+
+/// An accent icon followed by a name, as one label.
+fn with_icon(ui: &egui::Ui, symbol: &str, text: &str) -> egui::text::LayoutJob {
+    let p = Palette::of(ui);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(symbol, 0.0, egui::TextFormat::simple(theme::icon_font(13.0), p.accent));
+    job.append(text, 8.0, egui::TextFormat::simple(theme::body(13.0), p.fg));
+    job
 }
 
 /// One job in the transfers list.
