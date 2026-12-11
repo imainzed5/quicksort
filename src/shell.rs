@@ -111,6 +111,32 @@ impl Drop for Pidl {
     }
 }
 
+/// The user's usual folders, as the sidebar names them, and how Windows
+/// knows each.
+pub const USUAL_PLACES: [(&str, windows::core::GUID); 6] = [
+    ("Desktop", FOLDERID_Desktop),
+    ("Documents", FOLDERID_Documents),
+    ("Downloads", FOLDERID_Downloads),
+    ("Pictures", FOLDERID_Pictures),
+    ("Music", FOLDERID_Music),
+    ("Videos", FOLDERID_Videos),
+];
+
+/// Where one of the user's usual folders really is. Often not in the
+/// profile folder: OneDrive, or the user, can move them anywhere. Not checked
+/// on disk (that could wait on a network share), so it may not exist.
+pub fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    // SAFETY: on success Windows hands over a string that is ours to free,
+    // and it is freed once copied.
+    unsafe {
+        let text = SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, None).ok()?;
+        let path = PathBuf::from(std::ffi::OsString::from_wide(text.as_wide()));
+        windows::Win32::System::Com::CoTaskMemFree(Some(text.0 as *const c_void));
+        Some(path).filter(|path| path.is_absolute())
+    }
+}
+
 // ---- the full Windows right-click menu --------------------------------
 
 thread_local! {
@@ -389,6 +415,16 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, bytes).unwrap();
         path
+    }
+
+    #[test]
+    fn windows_says_where_the_usual_folders_are() {
+        for (name, id) in USUAL_PLACES {
+            let path = known_folder(&id).unwrap_or_else(|| panic!("no path for {name}"));
+            assert!(path.is_absolute(), "{name}: {}", path.display());
+        }
+        // The Desktop, at least, is always there.
+        assert!(known_folder(&FOLDERID_Desktop).unwrap().is_dir());
     }
 
     #[test]

@@ -2,6 +2,7 @@
 // it runs on worker threads. Results come back to the UI as `Msg` values.
 
 use std::{
+    collections::HashMap,
     ffi::OsStr,
     fs,
     io::{self, Read},
@@ -83,6 +84,10 @@ pub enum Msg {
     /// A paste would clash with these existing names; nothing was touched.
     /// The UI asks what to do and sends the request again with the answer.
     Conflict(u64, PasteRequest, Vec<String>),
+    /// These were to go to the Recycle Bin, but the second list is where
+    /// there is none; nothing was touched. The UI asks before those are
+    /// deleted for good.
+    NoRecycleBin(Vec<PathBuf>, Vec<PathBuf>),
     /// What a typed path turned out to be, for the tab that asked.
     Resolved(u64, PathBuf, PathKind),
     /// An icon or thumbnail is ready (or could not be made).
@@ -653,17 +658,40 @@ pub fn unique_dest(dir: &Path, name: &OsStr) -> PathBuf {
     (2..10_000).map(numbered).find(|candidate| !taken(candidate)).unwrap_or_else(|| numbered(10_000))
 }
 
-pub fn spawn_trash(paths: Vec<PathBuf>, tx: Sender<Msg>, ctx: egui::Context) {
+/// Move `paths` to the Recycle Bin. Where there is none (a network share, a
+/// USB stick) Windows would quietly delete for good instead, so unless
+/// `forever_ok` nothing is touched and the request comes back as
+/// `Msg::NoRecycleBin` for the UI to ask about first.
+pub fn spawn_trash(paths: Vec<PathBuf>, forever_ok: bool, tx: Sender<Msg>, ctx: egui::Context) {
     thread::spawn(move || {
-        let text = match trash::delete_all(&paths) {
-            Ok(()) => {
-                let count = paths.len();
-                let _ = tx.send(Msg::Undoable(UndoOp::Trashed(paths)));
-                format!("Moved {count} item(s) to the Recycle Bin")
-            }
-            Err(e) => format!("Delete failed: {e}"),
-        };
-        let _ = tx.send(Msg::OpDone(text));
+        // Asked once per drive or share, not once per item.
+        let mut drives: HashMap<PathBuf, bool> = HashMap::new();
+        let (binned, unbinned): (Vec<PathBuf>, Vec<PathBuf>) = paths.iter().cloned().partition(|path| {
+            let root = path.ancestors().last().unwrap_or(path).to_path_buf();
+            *drives.entry(root).or_insert_with(|| crate::win::has_recycle_bin(path))
+        });
+        if !unbinned.is_empty() && !forever_ok {
+            let _ = tx.send(Msg::NoRecycleBin(paths, unbinned));
+            ctx.request_repaint();
+            return;
+        }
+        // Never both kinds in one go: given a single item that has no
+        // Recycle Bin, Windows deletes every item of the request for good.
+        let mut said = Vec::new();
+        if !binned.is_empty() {
+            said.push(match trash::delete_all(&binned) {
+                Ok(()) => {
+                    let text = format!("Moved {} item(s) to the Recycle Bin", binned.len());
+                    let _ = tx.send(Msg::Undoable(UndoOp::Trashed(binned)));
+                    text
+                }
+                Err(e) => format!("Delete failed: {e}"),
+            });
+        }
+        if !unbinned.is_empty() {
+            said.push(delete_forever(&unbinned));
+        }
+        let _ = tx.send(Msg::OpDone(said.join(" · ")));
         ctx.request_repaint();
     });
 }
@@ -672,29 +700,34 @@ pub fn spawn_trash(paths: Vec<PathBuf>, tx: Sender<Msg>, ctx: egui::Context) {
 /// can't be deleted and says how many were left.
 pub fn spawn_delete_forever(paths: Vec<PathBuf>, tx: Sender<Msg>, ctx: egui::Context) {
     thread::spawn(move || {
-        let mut first_error = None;
-        let mut failed = 0;
-        for path in &paths {
-            let result = match fs::symlink_metadata(path) {
-                Ok(md) if md.is_dir() => fs::remove_dir_all(path),
-                // A link to a folder is removed as a link, leaving its target alone.
-                Ok(md) if md.file_type().is_symlink() => fs::remove_dir(path).or_else(|_| remove_file_force(path)),
-                Ok(_) => remove_file_force(path),
-                Err(e) => Err(e),
-            };
-            if let Err(e) = result {
-                failed += 1;
-                first_error.get_or_insert_with(|| format!("{}: {e}", path.display()));
-            }
-        }
-        let done = paths.len() - failed;
-        let text = match first_error {
-            None => format!("Permanently deleted {done} item(s)"),
-            Some(e) => format!("Permanently deleted {done} of {} — could not delete {e}", paths.len()),
-        };
+        let text = delete_forever(&paths);
         let _ = tx.send(Msg::OpDone(text));
         ctx.request_repaint();
     });
+}
+
+/// Delete `paths` for good, and say how that went.
+fn delete_forever(paths: &[PathBuf]) -> String {
+    let mut first_error = None;
+    let mut failed = 0;
+    for path in paths {
+        let result = match fs::symlink_metadata(path) {
+            Ok(md) if md.is_dir() => fs::remove_dir_all(path),
+            // A link to a folder is removed as a link, leaving its target alone.
+            Ok(md) if md.file_type().is_symlink() => fs::remove_dir(path).or_else(|_| remove_file_force(path)),
+            Ok(_) => remove_file_force(path),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
+            failed += 1;
+            first_error.get_or_insert_with(|| format!("{}: {e}", path.display()));
+        }
+    }
+    let done = paths.len() - failed;
+    match first_error {
+        None => format!("Permanently deleted {done} item(s)"),
+        Some(e) => format!("Permanently deleted {done} of {} — could not delete {e}", paths.len()),
+    }
 }
 
 /// Rename one file or folder, refusing to land on a name that is in use.
@@ -853,14 +886,12 @@ pub fn spawn_clipboard_set(paths: Vec<PathBuf>, cut: bool, tx: Sender<Msg>, ctx:
     });
 }
 
-/// Read the files on the Windows clipboard for `tab_id` to paste.
+/// Read the files on the Windows clipboard for `tab_id` to paste. A cut
+/// stays on the clipboard until the files have been moved (see
+/// `PasteRequest::from_clipboard`).
 pub fn spawn_clipboard_get(tab_id: u64, tx: Sender<Msg>, ctx: egui::Context) {
     thread::spawn(move || {
         let Some((sources, cut)) = crate::win::clipboard_get_files() else { return };
-        if cut {
-            // Once moved, the files are no longer where the clipboard says.
-            crate::win::clipboard_clear();
-        }
         let _ = tx.send(Msg::Clipboard(tab_id, sources, cut));
         ctx.request_repaint();
     });

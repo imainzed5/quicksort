@@ -394,23 +394,37 @@ pub enum DriveKind {
     Other,
 }
 
-/// The drive's name as Explorer shows it ("Data", or "" if it has none)
-/// and what sort of drive it is. Asking a network drive can take seconds,
-/// so this is only called from a worker.
-pub fn volume_info(root: &Path) -> (String, DriveKind) {
+/// What sort of drive `root` ("C:\" or "\\server\share\") is.
+pub fn drive_kind(root: &Path) -> DriveKind {
     const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_FIXED: u32 = 3;
     const DRIVE_REMOTE: u32 = 4;
     const DRIVE_CDROM: u32 = 5;
     let wide = wide(root);
     // SAFETY: `wide` is NUL-terminated.
-    let kind = match unsafe { GetDriveTypeW(wide.as_ptr()) } {
+    match unsafe { GetDriveTypeW(wide.as_ptr()) } {
         DRIVE_FIXED => DriveKind::Fixed,
         DRIVE_REMOVABLE => DriveKind::Removable,
         DRIVE_REMOTE => DriveKind::Network,
         DRIVE_CDROM => DriveKind::Optical,
         _ => DriveKind::Other,
-    };
+    }
+}
+
+/// Whether deleting `path` can go to a Recycle Bin. Only local hard drives
+/// have one: from a network share, a USB stick or a memory card Windows
+/// deletes for good, and says nothing about it.
+pub fn has_recycle_bin(path: &Path) -> bool {
+    // The drive or share the path is on: "C:\" or "\\server\share\".
+    path.ancestors().last().is_some_and(|root| drive_kind(root) == DriveKind::Fixed)
+}
+
+/// The drive's name as Explorer shows it ("Data", or "" if it has none)
+/// and what sort of drive it is. Asking a network drive can take seconds,
+/// so this is only called from a worker.
+pub fn volume_info(root: &Path) -> (String, DriveKind) {
+    let kind = drive_kind(root);
+    let wide = wide(root);
     let mut name = [0u16; 261];
     // SAFETY: the buffer and its length match; the other outputs are optional.
     let ok = unsafe {

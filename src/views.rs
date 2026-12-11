@@ -1129,7 +1129,7 @@ impl App {
                 (n, 0) => format!("{n} drives"),
                 (n, f) => format!("{n} drive{}, {f} almost full", if n == 1 { "" } else { "s" }),
             }
-        } else if self.tab.loading && self.tab.view.is_empty() {
+        } else if self.tab.shows_loading() && self.tab.view.is_empty() {
             if self.tab.search.is_some() { "Searching… (Esc to stop)".to_owned() } else { "Loading…".to_owned() }
         } else {
             let shown = self.tab.view.len();
@@ -1145,7 +1145,7 @@ impl App {
                 (_, picked) => format!("{picked} of {shown} selected"),
             };
             text += free.as_deref().unwrap_or("");
-            if self.tab.loading {
+            if self.tab.shows_loading() {
                 text += if self.tab.search.is_some() { " · searching…" } else { " · loading…" };
             }
             text
@@ -1155,7 +1155,7 @@ impl App {
         if let Some(t) = self.tab.load_time.filter(|_| self.tab.in_folder()) {
             resp.on_hover_text(format!("Listed in {:.1} ms", t.as_secs_f64() * 1000.0));
         }
-        if self.tab.loading || self.busy_ops > 0 {
+        if self.tab.shows_loading() || self.busy_ops > 0 {
             let spot = Rect::from_center_size(pos2(middle.min.x - 12.0, y), vec2(11.0, 11.0));
             egui::Spinner::new().size(11.0).color(p.muted).paint_at(ui, spot);
         }

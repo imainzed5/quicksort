@@ -58,7 +58,8 @@ impl App {
     /// Ask what to do when pasted names already exist at the destination:
     /// one answer for all of them, or a different one for some.
     pub(crate) fn conflict_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        let Some(conflict) = &mut self.conflict else { return };
+        // Several pastes can clash at once; they are asked about in turn.
+        let Some(conflict) = self.conflicts.front_mut() else { return };
         let count = conflict.clashes.len();
         let title = if count == 1 {
             "An item with this name is already there".to_owned()
@@ -134,28 +135,43 @@ impl App {
         actions.push(Action::ResolveConflict(choice));
     }
 
-    /// "Are you sure?" before deleting without the Recycle Bin.
+    /// "Are you sure?" before deleting without the Recycle Bin: asked for,
+    /// or because there is none where the items are.
     pub(crate) fn confirm_delete_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        let Some(paths) = &self.confirm_delete else { return };
-        let count = paths.len();
+        let Some(confirm) = &self.confirm_delete else { return };
+        // The items that will be gone for good.
+        let forever = confirm.no_bin.as_ref().unwrap_or(&confirm.paths);
+        let count = forever.len();
         let title = if count == 1 {
             "Delete this item permanently?".to_owned()
         } else {
             format!("Delete {} items permanently?", util::grouped(count as u64))
         };
-        let text = if count == 1 {
-            "It won't go to the Recycle Bin, so it can't be put back."
-        } else {
-            "They won't go to the Recycle Bin, so they can't be put back."
+        let (it, they) = if count == 1 { ("It", "it") } else { ("They", "they") };
+        let text = match confirm.no_bin {
+            None => format!("{it} won't go to the Recycle Bin, so {they} can't be put back."),
+            Some(_) => {
+                let mut text = format!(
+                    "{it} {} on a network or removable drive, which has no Recycle Bin, so {they} can't be put back.",
+                    if count == 1 { "is" } else { "are" }
+                );
+                let rest = confirm.paths.len() - count;
+                match rest {
+                    0 => {}
+                    1 => text += " The other one still goes to the Recycle Bin.",
+                    _ => text += &format!(" The other {} still go to the Recycle Bin.", util::grouped(rest as u64)),
+                }
+                text
+            }
         };
         let names: Vec<String> =
-            paths.iter().map(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
+            forever.iter().map(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
         let sheet = Sheet {
             id: "confirm_delete",
             symbol: glyph::DELETE,
             danger: true,
             title: &title,
-            text,
+            text: &text,
             width: 380.0,
             buttons: &[("Cancel", Tone::Plain, true), ("Delete Permanently", Tone::Danger, true)],
             // Escape is the safe answer; Enter deliberately does nothing.

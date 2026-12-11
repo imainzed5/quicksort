@@ -35,7 +35,7 @@ QuickSort exists because Windows Explorer gets slow and stops responding. Its on
 
 **Working with files**
 
-- **File operations** — copy, cut, paste, rename, new folder, new file, delete to the Recycle Bin, delete permanently.
+- **File operations** — copy, cut, paste, rename, new folder, new file, delete to the Recycle Bin, delete permanently. Network shares and USB sticks have no Recycle Bin, so deleting there asks first instead of quietly deleting for good.
 - **Undo** (`Ctrl+Z`) — takes back the last move, rename, new item, copy or delete.
 - **Batch rename** — select several items and press `F2`: find and replace, plus a pattern with a running number, with a preview of every new name.
 - **Zip** — compress the selection to a `.zip`, or extract one, from the right-click menu.

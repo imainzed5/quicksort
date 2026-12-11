@@ -13,7 +13,7 @@ use std::{
 use eframe::egui;
 
 use crate::{
-    App, BatchRename, Page, Place, Rename, SortKey,
+    App, BatchRename, ConfirmDelete, Page, Place, Rename, SortKey,
     fsops::{self, Msg},
     shell,
     transfer::{OnConflict, PasteRequest, Work},
@@ -599,17 +599,24 @@ impl App {
                 }
             }
             Action::ResolveConflict(choice) => {
-                if let (Some(conflict), Some(choice)) = (self.conflict.take(), choice) {
-                    let mut request = conflict.request;
-                    request.on_conflict = choice;
-                    request.per_item = conflict
-                        .clashes
-                        .into_iter()
-                        .zip(conflict.choices)
-                        .filter_map(|(name, own)| own.map(|own| (name, own)))
-                        .collect();
-                    self.start_paste(request, ctx);
-                }
+                // The question on screen is the oldest; the next one follows.
+                let Some(conflict) = self.conflicts.pop_front() else { return };
+                let Some(choice) = choice else {
+                    // Cancelled: a cut is still on the clipboard, to paste again.
+                    if conflict.request.from_clipboard {
+                        self.clipboard_move = None;
+                    }
+                    return;
+                };
+                let mut request = conflict.request;
+                request.on_conflict = choice;
+                request.per_item = conflict
+                    .clashes
+                    .into_iter()
+                    .zip(conflict.choices)
+                    .filter_map(|(name, own)| own.map(|own| (name, own)))
+                    .collect();
+                self.start_paste(request, ctx);
             }
             Action::RetryFailed => {
                 if let Some(request) = self.report.take().and_then(|report| report.retry) {
@@ -624,21 +631,25 @@ impl App {
                 }
                 self.busy_ops += 1;
                 self.status = format!("Moving {} item(s) to the Recycle Bin…", paths.len());
-                fsops::spawn_trash(paths, self.tx.clone(), ctx.clone());
+                fsops::spawn_trash(paths, false, self.tx.clone(), ctx.clone());
             }
             Action::DeleteForever => {
                 let paths = self.selected_paths();
                 if !paths.is_empty() {
-                    self.confirm_delete = Some(paths);
+                    self.confirm_delete = Some(ConfirmDelete { paths, no_bin: None });
                 }
             }
             Action::ConfirmDelete(yes) => {
-                if let Some(paths) = self.confirm_delete.take()
+                if let Some(ConfirmDelete { paths, no_bin }) = self.confirm_delete.take()
                     && yes
                 {
                     self.busy_ops += 1;
                     self.status = format!("Deleting {} item(s)…", paths.len());
-                    fsops::spawn_delete_forever(paths, self.tx.clone(), ctx.clone());
+                    match no_bin {
+                        // Asked because some had no Recycle Bin: the rest still go there.
+                        Some(_) => fsops::spawn_trash(paths, true, self.tx.clone(), ctx.clone()),
+                        None => fsops::spawn_delete_forever(paths, self.tx.clone(), ctx.clone()),
+                    }
                 }
             }
             Action::Undo => match self.undo.pop() {

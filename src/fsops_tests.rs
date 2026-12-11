@@ -115,7 +115,7 @@ fn delete_goes_to_recycle_bin_and_undo_brings_it_back() {
     let file = t.0.join(format!("quicksort-delete-test-{}.txt", std::process::id()));
     fs::write(&file, "bye").unwrap();
     let (tx, rx) = mpsc::channel();
-    spawn_trash(vec![file.clone()], tx.clone(), egui::Context::default());
+    spawn_trash(vec![file.clone()], false, tx.clone(), egui::Context::default());
     let Msg::Undoable(undo) = next(&rx) else { panic!("a delete can be undone") };
     let Msg::OpDone(text) = next(&rx) else { panic!("no OpDone") };
     assert!(text.starts_with("Moved 1 item"), "{text}");
@@ -130,6 +130,46 @@ fn delete_goes_to_recycle_bin_and_undo_brings_it_back() {
     let left: Vec<_> =
         trash::os_limited::list().unwrap().into_iter().filter(|item| item.original_path() == file).collect();
     assert!(left.is_empty(), "the test file is still in the Recycle Bin");
+}
+
+/// A network path has no Recycle Bin, and Windows would delete from it for
+/// good without a word. This reaches the temp folder through the computer's
+/// own administrative share (\\localhost\D$), where that is allowed.
+#[test]
+fn delete_where_there_is_no_recycle_bin_asks_first() {
+    let t = TempDir::new("nobin");
+    let local = t.0.join(format!("quicksort-nobin-local-{}.txt", std::process::id()));
+    let remote = t.0.join("remote.txt");
+    fs::write(&local, "stays local").unwrap();
+    fs::write(&remote, "bye").unwrap();
+    let text = remote.display().to_string();
+    let shared = PathBuf::from(format!(r"\\localhost\{}${}", &text[..1], &text[2..]));
+    if !text[1..].starts_with(r":\") || !shared.exists() {
+        eprintln!("no administrative share to test with here; test skipped");
+        return;
+    }
+    assert!(crate::win::has_recycle_bin(&local));
+    assert!(!crate::win::has_recycle_bin(&shared));
+
+    let (tx, rx) = mpsc::channel();
+    let both = vec![local.clone(), shared.clone()];
+    spawn_trash(both.clone(), false, tx.clone(), egui::Context::default());
+    let Msg::NoRecycleBin(all, forever) = next(&rx) else { panic!("deleted without asking") };
+    assert_eq!((all, forever), (both.clone(), vec![shared.clone()]));
+    assert!(local.exists() && remote.exists(), "something was deleted before the answer");
+
+    // Once the user agrees: the local file goes to the bin, the other for good.
+    spawn_trash(both, true, tx, egui::Context::default());
+    let Msg::Undoable(UndoOp::Trashed(undoable)) = next(&rx) else { panic!("the recycled part can be undone") };
+    assert_eq!(undoable, std::slice::from_ref(&local));
+    let Msg::OpDone(text) = next(&rx) else { panic!("no OpDone") };
+    assert_eq!(text, "Moved 1 item(s) to the Recycle Bin · Permanently deleted 1 item(s)");
+    assert!(!local.exists() && !remote.exists());
+
+    let left: Vec<_> =
+        trash::os_limited::list().unwrap().into_iter().filter(|item| item.original_path() == local).collect();
+    assert_eq!(left.len(), 1, "the local file should be in the Recycle Bin");
+    trash::os_limited::purge_all(left).unwrap();
 }
 
 #[test]

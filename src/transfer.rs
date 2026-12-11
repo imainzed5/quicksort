@@ -97,11 +97,15 @@ pub struct PasteRequest {
     /// Names the user answered for one by one, where that differs from
     /// `on_conflict`.
     pub per_item: Vec<(String, OnConflict)>,
+    /// The sources were cut to the Windows clipboard. They stay on it until
+    /// they have actually been moved (see `release_clipboard`), so a paste
+    /// that is cancelled or skipped loses nothing.
+    pub from_clipboard: bool,
 }
 
 impl PasteRequest {
     pub fn new(sources: Vec<PathBuf>, dest_dir: PathBuf, cut: bool) -> Self {
-        Self { sources, dest_dir, cut, on_conflict: OnConflict::Ask, per_item: Vec::new() }
+        Self { sources, dest_dir, cut, on_conflict: OnConflict::Ask, per_item: Vec::new(), from_clipboard: false }
     }
 
     fn choice_for(&self, name: &OsStr) -> OnConflict {
@@ -646,7 +650,11 @@ pub fn start_queue(tx: Sender<Msg>, ctx: egui::Context) -> Queue {
                 Outcome::message("Cancelled")
             } else {
                 match &job.work {
-                    Work::Paste(req) => run_paste(req, &job.progress),
+                    Work::Paste(req) => {
+                        let outcome = run_paste(req, &job.progress);
+                        release_clipboard(req);
+                        outcome
+                    }
                     Work::Zip(sources, dest_dir) => crate::archive::zip(sources, dest_dir, &job.progress),
                     Work::Unzip(archives, dest_dir) => crate::archive::unzip(archives, dest_dir, &job.progress),
                 }
@@ -658,6 +666,27 @@ pub fn start_queue(tx: Sender<Msg>, ctx: egui::Context) -> Queue {
         }
     });
     queue
+}
+
+/// After a move of files cut to the clipboard: what has gone is no longer
+/// where the clipboard says, so it comes off, and only what is still to be
+/// moved (skipped, failed, or left by a cancel) stays on as a cut. The
+/// clipboard is left alone if something else has been put on it meanwhile.
+fn release_clipboard(req: &PasteRequest) {
+    if !req.cut || !req.from_clipboard {
+        return;
+    }
+    let left: Vec<PathBuf> = req.sources.iter().filter(|src| fs::symlink_metadata(src).is_ok()).cloned().collect();
+    if left.len() == req.sources.len()
+        || !crate::win::clipboard_get_files().is_some_and(|(files, cut)| cut && files == req.sources)
+    {
+        return;
+    }
+    if left.is_empty() {
+        crate::win::clipboard_clear();
+    } else {
+        crate::win::clipboard_set_files(&left, true);
+    }
 }
 
 /// Get a paste ready on a thread of its own, then put it in the queue. With

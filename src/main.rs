@@ -32,7 +32,7 @@ mod watch;
 mod win;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -166,6 +166,15 @@ struct Conflict {
     /// An answer for one name on its own; `None` = whatever button is pressed
     /// for the rest.
     choices: Vec<Option<OnConflict>>,
+}
+
+/// Items to delete for good, once the user says yes.
+struct ConfirmDelete {
+    paths: Vec<PathBuf>,
+    /// Set when they were meant for the Recycle Bin, but these of them are
+    /// where there is none. Only these are deleted for good; the rest still
+    /// go to the bin.
+    no_bin: Option<Vec<PathBuf>>,
 }
 
 /// Everything that went wrong in the last job, with a way to try again.
@@ -307,6 +316,20 @@ struct Tab {
     /// Folders whose contents this listing has asked a worker for (asked
     /// once per listing; a refresh starts over).
     requested: HashSet<PathBuf>,
+    /// A refresh being read while the listing on screen stays; it takes the
+    /// listing's place in one go once complete (see `finish_refresh`).
+    refresh: Option<Refresh>,
+}
+
+/// A refresh on its way.
+struct Refresh {
+    /// What has been read so far.
+    entries: Vec<Entry>,
+    /// Once the folder itself has been read: the folders opened up in it
+    /// that are still being read again.
+    awaiting: Option<HashSet<PathBuf>>,
+    error: Option<String>,
+    note: Option<String>,
 }
 
 impl Tab {
@@ -350,6 +373,7 @@ impl Tab {
             rename_after_load: None,
             expanded: HashSet::new(),
             requested: HashSet::new(),
+            refresh: None,
         }
     }
 
@@ -400,6 +424,12 @@ impl Tab {
     fn stop_listing(&self) {
         self.live.store(u64::MAX, Ordering::Relaxed);
     }
+
+    /// Whether to show that the folder is being read. A refresh happens
+    /// behind the listing on screen, and says so only if it takes a while.
+    fn shows_loading(&self) -> bool {
+        self.loading && (self.refresh.is_none() || self.load_started.elapsed() >= QUIET_REFRESH)
+    }
 }
 
 /// Parts of the window that act as its title bar this frame, collected while
@@ -415,6 +445,9 @@ struct Caption {
 /// While a big folder is still streaming in, its rows are sorted at most
 /// this often rather than once for every batch that arrives.
 const SORT_PAUSE: Duration = Duration::from_millis(150);
+
+/// A refresh shorter than this goes unmentioned in the status bar.
+const QUIET_REFRESH: Duration = Duration::from_millis(500);
 
 struct App {
     /// The tab in the pane being worked in. Normally that is the left pane's
@@ -456,12 +489,16 @@ struct App {
     jobs: Vec<Job>,
     next_job_id: u64,
     queue: transfer::Queue,
-    conflict: Option<Conflict>,
+    /// Pastes waiting for an answer about name clashes, asked one at a time.
+    conflicts: VecDeque<Conflict>,
+    /// A move of files cut to the clipboard that has been started and not
+    /// finished yet: its job and its files (see `PasteRequest::from_clipboard`).
+    clipboard_move: Option<(u64, Vec<PathBuf>)>,
     report: Option<Report>,
     /// Things Ctrl+Z can take back, newest last.
     undo: Vec<UndoOp>,
     /// A permanent delete waiting for a yes.
-    confirm_delete: Option<Vec<PathBuf>>,
+    confirm_delete: Option<ConfirmDelete>,
     batch: Option<BatchRename>,
     /// Whether Ctrl+V was already down last frame (so one press pastes once).
     paste_key_was_down: bool,
@@ -597,8 +634,9 @@ impl App {
         let profile_name =
             home.file_name().map_or_else(|| "Profile".to_owned(), |n| n.to_string_lossy().into_owned());
         let mut places = vec![(profile_name, home.clone())];
-        for name in ["Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos"] {
-            places.push((name.to_owned(), home.join(name)));
+        for (name, id) in shell::USUAL_PLACES {
+            // Ask Windows where each is: OneDrive moves them out of the profile.
+            places.push((name.to_owned(), shell::known_folder(&id).unwrap_or_else(|| home.join(name))));
         }
         fsops::spawn_places_check(places.iter().skip(1).map(|(_, p)| p.clone()).collect(), tx.clone(), ctx.clone());
 
@@ -661,7 +699,8 @@ impl App {
             jobs: Vec::new(),
             next_job_id: 0,
             queue: transfer::start_queue(tx.clone(), ctx.clone()),
-            conflict: None,
+            conflicts: VecDeque::new(),
+            clipboard_move: None,
             report: None,
             undo: Vec::new(),
             confirm_delete: None,
@@ -1023,6 +1062,7 @@ impl App {
         self.tab.error = None;
         self.tab.note = None;
         self.tab.loading = false;
+        self.tab.refresh = None;
         self.tab.load_time = None;
         self.tab.filter.clear();
         self.tab.search = None;
@@ -1086,12 +1126,9 @@ impl App {
 
     // ---- navigation -----------------------------------------------------
 
+    /// List the folder from scratch: the list empties and fills up again as
+    /// the folder is read.
     fn load(&mut self, ctx: &egui::Context) {
-        self.gen_counter += 1;
-        self.tab.generation = self.gen_counter;
-        self.tab.needs_reload = false;
-        self.tab.reload_again = false;
-        self.tab.live.store(self.tab.generation, Ordering::Relaxed);
         self.tab.entries.clear();
         self.tab.view.clear();
         self.tab.selected.clear();
@@ -1100,12 +1137,23 @@ impl App {
         self.tab.rename = None;
         self.tab.error = None;
         self.tab.note = None;
-        self.tab.loading = true;
-        self.tab.requested.clear();
+        self.tab.refresh = None;
         self.tab.view_stale = false;
-        self.tab.load_started = Instant::now();
         self.tab.load_time = None;
         self.tab.path_edit = self.tab.cwd.display().to_string();
+        self.start_listing(ctx);
+    }
+
+    /// Start reading the tab's folder (or searching it) under a new listing id.
+    fn start_listing(&mut self, ctx: &egui::Context) {
+        self.gen_counter += 1;
+        self.tab.generation = self.gen_counter;
+        self.tab.needs_reload = false;
+        self.tab.reload_again = false;
+        self.tab.live.store(self.tab.generation, Ordering::Relaxed);
+        self.tab.loading = true;
+        self.tab.requested.clear();
+        self.tab.load_started = Instant::now();
         let (cwd, generation, live) = (self.tab.cwd.clone(), self.tab.generation, self.tab.live.clone());
         // Search results are not one folder, so there is nothing to watch.
         self.watch(self.tab.search.is_none().then(|| cwd.clone()));
@@ -1115,23 +1163,80 @@ impl App {
         }
     }
 
-    /// Refresh the folder without disturbing the user: the selection and
-    /// scroll position stay, and a rename in progress is left alone.
+    /// Refresh the folder without disturbing the user: the list stays on
+    /// screen until the new one is complete, and the selection, cursor and
+    /// scroll position stay with it.
     fn soft_reload(&mut self, ctx: &egui::Context) {
-        if !self.tab.in_folder() || self.tab.rename.is_some() {
+        if !self.tab.in_folder() {
+            self.tab.reload_again = false;
             return;
         }
-        if self.tab.loading {
-            // Something changed while the folder was being read. The listing
-            // in flight may have missed it, so read it once more afterwards.
+        if self.tab.loading || self.tab.rename.is_some() {
+            // Something changed while the folder was being read (the listing
+            // in flight may have missed it), or while a new name is being
+            // typed: read it once more afterwards.
             self.tab.reload_again = true;
             return;
         }
-        if self.tab.reselect.is_empty() {
-            self.tab.reselect =
-                self.tab.selected.iter().filter_map(|&i| self.tab.entries.get(i)).map(|e| e.path.clone()).collect();
+        self.tab.refresh = Some(Refresh { entries: Vec::new(), awaiting: None, error: None, note: None });
+        self.start_listing(ctx);
+        // If it takes a while, the status bar says so.
+        ctx.request_repaint_after(QUIET_REFRESH);
+    }
+
+    /// A refresh has read the folder itself. The folders opened up in it are
+    /// read again before anything changes on screen, so that they do not
+    /// close and open again.
+    fn refresh_read(&mut self, ctx: &egui::Context) {
+        let failed = self.tab.refresh.as_ref().is_none_or(|r| r.error.is_some());
+        let open = if failed { Vec::new() } else { self.folders_to_reopen() };
+        let mut awaiting = HashSet::new();
+        for (folder, depth) in open {
+            awaiting.insert(folder.clone());
+            self.list_children(folder, depth, ctx);
         }
-        self.load(ctx);
+        let complete = awaiting.is_empty();
+        if let Some(refresh) = &mut self.tab.refresh {
+            refresh.awaiting = Some(awaiting);
+        }
+        if complete {
+            self.finish_refresh(ctx);
+        }
+    }
+
+    /// Put a completed refresh on screen in place of the old listing, with
+    /// the selection, the cursor and a rename in progress kept on the same
+    /// items.
+    fn finish_refresh(&mut self, ctx: &egui::Context) {
+        let Some(Refresh { entries, error, note, .. }) = self.tab.refresh.take() else { return };
+        let tab = &mut self.tab;
+        let old = std::mem::replace(&mut tab.entries, entries);
+        let path_at = |pos: Option<usize>| pos.and_then(|p| tab.view.get(p)).map(|&i| old[i].path.clone());
+        let (cursor, anchor) = (path_at(tab.cursor), path_at(tab.anchor));
+        let selected: HashSet<&Path> = tab.selected.iter().filter_map(|&i| old.get(i)).map(|e| e.path.as_path()).collect();
+        tab.selected = (0..tab.entries.len()).filter(|&i| selected.contains(tab.entries[i].path.as_path())).collect();
+        tab.rename = tab.rename.take().and_then(|mut rename| {
+            let path = &old.get(rename.idx)?.path;
+            rename.idx = tab.entries.iter().position(|e| e.path == *path)?;
+            Some(rename)
+        });
+        (tab.cursor, tab.anchor) = (None, None);
+        tab.error = error;
+        tab.note = note;
+        tab.loading = false;
+        tab.load_time = Some(tab.load_started.elapsed());
+        self.listing_changed(ctx);
+
+        // The cursor and anchor back on their items, unless something (a
+        // rename, a new item) has put them elsewhere meanwhile.
+        let tab = &mut self.tab;
+        let pos_of = |path: Option<PathBuf>| path.and_then(|p| tab.view.iter().position(|&i| tab.entries[i].path == p));
+        if tab.cursor.is_none() {
+            tab.cursor = pos_of(cursor);
+        }
+        if tab.anchor.is_none() {
+            tab.anchor = pos_of(anchor);
+        }
     }
 
     /// Files changed on disk through something we did: bring every folder
@@ -1179,7 +1284,11 @@ impl App {
             |n| n.to_string_lossy().into_owned(),
         );
         let label = format!("{verb} {} item(s) to {folder}", request.sources.len());
+        let cut_files = (request.cut && request.from_clipboard).then(|| request.sources.clone());
         self.start_job(label, request.sources.len(), Work::Paste(request), ctx);
+        if let Some(files) = cut_files {
+            self.clipboard_move = Some((self.next_job_id, files));
+        }
     }
 
     fn push_undo(&mut self, op: UndoOp) {
@@ -1353,25 +1462,30 @@ impl App {
             return;
         }
         // Folders that were opened up before a refresh open up again.
-        if self.tab.search.is_none() && !self.tab.expanded.is_empty() {
-            let cwd = self.tab.cwd.clone();
-            let open: Vec<(PathBuf, u8)> = self
-                .tab
-                .expanded
-                .iter()
-                .filter(|path| !self.tab.requested.contains(*path))
-                .filter_map(|path| {
-                    let levels = path.strip_prefix(&cwd).ok()?.components().count();
-                    (levels > 0).then(|| (path.clone(), levels.min(255) as u8))
-                })
-                .collect();
-            for (folder, depth) in open {
-                self.list_children(folder, depth, ctx);
-            }
+        for (folder, depth) in self.folders_to_reopen() {
+            self.list_children(folder, depth, ctx);
         }
         if self.folder_sizes && self.tab.search.is_none() {
             self.start_folder_sizes(0, ctx);
         }
+    }
+
+    /// Folders opened up in the list whose contents this listing has not
+    /// asked for yet, with how deep inside the folder each is.
+    fn folders_to_reopen(&self) -> Vec<(PathBuf, u8)> {
+        if self.tab.search.is_some() {
+            return Vec::new();
+        }
+        let cwd = &self.tab.cwd;
+        self.tab
+            .expanded
+            .iter()
+            .filter(|path| !self.tab.requested.contains(*path))
+            .filter_map(|path| {
+                let levels = path.strip_prefix(cwd).ok()?.components().count();
+                (levels > 0).then(|| (path.clone(), levels.min(255) as u8))
+            })
+            .collect()
     }
 
     /// Select again what was selected before a refresh, as it shows up.
@@ -1409,7 +1523,21 @@ impl App {
     /// What is inside a folder opened up in the list has been read.
     fn children_arrived(&mut self, folder: PathBuf, mut found: Vec<Entry>, ctx: &egui::Context) {
         // Asked for once per listing, so never a second copy.
-        if !self.tab.requested.contains(&folder) || found.is_empty() {
+        if !self.tab.requested.contains(&folder) {
+            return;
+        }
+        // Part of a refresh: kept until the whole of it can be shown.
+        if let Some(refresh) = &mut self.tab.refresh {
+            refresh.entries.append(&mut found);
+            if let Some(awaiting) = &mut refresh.awaiting
+                && awaiting.remove(&folder)
+                && awaiting.is_empty()
+            {
+                self.finish_refresh(ctx);
+            }
+            return;
+        }
+        if found.is_empty() {
             return;
         }
         let first_new = self.tab.entries.len();
@@ -1478,22 +1606,38 @@ impl App {
             match msg {
                 Msg::Batch(generation, mut batch) => {
                     if let Some(right) = self.side_of_listing(generation) {
-                        self.pane_mut(right).entries.append(&mut batch);
-                        dirty[right as usize] = true;
+                        let tab = self.pane_mut(right);
+                        match &mut tab.refresh {
+                            // Shown once the refresh is complete.
+                            Some(refresh) => refresh.entries.append(&mut batch),
+                            None => {
+                                tab.entries.append(&mut batch);
+                                dirty[right as usize] = true;
+                            }
+                        }
                     }
                 }
                 Msg::Done(generation, err) => {
                     if let Some(right) = self.side_of_listing(generation) {
                         let tab = self.pane_mut(right);
-                        tab.loading = false;
-                        tab.error = err;
-                        tab.load_time = Some(tab.load_started.elapsed());
-                        dirty[right as usize] = true;
+                        if let Some(refresh) = &mut tab.refresh {
+                            refresh.error = err;
+                            self.in_pane(right, |app| app.refresh_read(ctx));
+                        } else {
+                            tab.loading = false;
+                            tab.error = err;
+                            tab.load_time = Some(tab.load_started.elapsed());
+                            dirty[right as usize] = true;
+                        }
                     }
                 }
                 Msg::Note(generation, text) => {
                     if let Some(right) = self.side_of_listing(generation) {
-                        self.pane_mut(right).note = Some(text);
+                        let tab = self.pane_mut(right);
+                        match &mut tab.refresh {
+                            Some(refresh) => refresh.note = Some(text),
+                            None => tab.note = Some(text),
+                        }
                     }
                 }
                 Msg::FolderSize(generation, row, bytes) => {
@@ -1556,7 +1700,12 @@ impl App {
                 Msg::Conflict(job, request, clashes) => {
                     self.jobs.retain(|j| j.id != job);
                     let choices = vec![None; clashes.len()];
-                    self.conflict = Some(Conflict { request, clashes, choices });
+                    self.conflicts.push_back(Conflict { request, clashes, choices });
+                }
+                Msg::NoRecycleBin(paths, forever) => {
+                    self.busy_ops = self.busy_ops.saturating_sub(1);
+                    self.status.clear();
+                    self.confirm_delete = Some(ConfirmDelete { paths, no_bin: Some(forever) });
                 }
                 Msg::Resolved(tab_id, path, kind) => {
                     // Only act if the tab that asked is still on screen.
@@ -1572,6 +1721,9 @@ impl App {
                 Msg::JobDone(id, outcome) => {
                     let label = self.jobs.iter().find(|j| j.id == id).map(|j| j.label.clone()).unwrap_or_default();
                     self.jobs.retain(|j| j.id != id);
+                    if self.clipboard_move.as_ref().is_some_and(|(job, _)| *job == id) {
+                        self.clipboard_move = None;
+                    }
                     self.status = outcome.text;
                     if let Some(op) = outcome.undo {
                         self.push_undo(op);
@@ -1606,10 +1758,16 @@ impl App {
                     Err(e) => self.status = e,
                 },
                 Msg::Clipboard(tab_id, sources, cut) => {
-                    if let Some(right) = self.side_of_tab(tab_id)
+                    // A cut stays on the clipboard until it has been moved, so
+                    // pasting it again meanwhile would move the same files twice.
+                    if cut && self.clipboard_move.as_ref().is_some_and(|(_, moving)| *moving == sources) {
+                        self.status = "Those items are already being moved".to_owned();
+                    } else if let Some(right) = self.side_of_tab(tab_id)
                         && let Some(dest_dir) = self.pane_mut(right).folder()
                     {
-                        self.start_paste(PasteRequest::new(sources, dest_dir, cut), ctx);
+                        let mut request = PasteRequest::new(sources, dest_dir, cut);
+                        request.from_clipboard = cut;
+                        self.start_paste(request, ctx);
                     }
                 }
                 Msg::Suggest(request, items) => {
@@ -1636,6 +1794,15 @@ impl App {
             } else if resort[right as usize] {
                 self.in_pane(right, |app| app.rebuild_view());
             }
+        }
+        // A refresh put off while a new name was being typed, now that the
+        // typing is over.
+        for right in [false, true] {
+            self.in_pane(right, |app| {
+                if app.tab.reload_again && !app.tab.loading && app.tab.rename.is_none() {
+                    app.soft_reload(ctx);
+                }
+            });
         }
     }
 

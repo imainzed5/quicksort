@@ -88,7 +88,7 @@ impl App {
 
         // Everything below would fight with typing in a text field, or with
         // a question that is waiting for an answer.
-        let asking = self.conflict.is_some()
+        let asking = !self.conflicts.is_empty()
             || self.confirm_delete.is_some()
             || self.batch.is_some()
             || self.report.is_some()
