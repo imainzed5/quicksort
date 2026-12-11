@@ -397,7 +397,7 @@ mod tests {
         let file = temp_file("note.txt", b"hello");
         let icon = load_image(&file, 32, Fetch::Icon).expect("Windows gave no icon");
         assert_eq!(icon.rgba.len(), icon.width * icon.height * 4);
-        assert!(icon.rgba.chunks_exact(4).any(|p| p[3] != 0), "icon is fully transparent");
+        assert!(icon.rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 0), "icon is fully transparent");
     }
 
     #[test]

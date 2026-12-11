@@ -282,7 +282,7 @@ mod tests {
         fs::write(src.join("2024/b.bin"), vec![9u8; 300_000]).unwrap();
 
         let progress = Progress::default();
-        let packed = zip(&[src.clone()], &t.0, &progress);
+        let packed = zip(std::slice::from_ref(&src), &t.0, &progress);
         assert_eq!(packed.text, "Compressed 2 file(s) into Photos.zip");
         assert!(packed.failures.is_empty());
         assert_eq!(progress.done_bytes.load(Relaxed), 300_005);
