@@ -29,6 +29,23 @@ pub fn format_time(time: Option<SystemTime>) -> String {
     }
 }
 
+/// A date the way people say it: "Today, 10:22", "Yesterday, 16:41", or
+/// "8 Dec 2026, 20:03" for anything older.
+pub fn friendly_time(time: Option<SystemTime>) -> String {
+    let Some(time) = time else { return String::new() };
+    let local = chrono::DateTime::<chrono::Local>::from(time);
+    let today = chrono::Local::now().date_naive();
+    let day = local.date_naive();
+    let clock = local.format("%H:%M");
+    if day == today {
+        format!("Today, {clock}")
+    } else if today.pred_opt() == Some(day) {
+        format!("Yesterday, {clock}")
+    } else {
+        format!("{}, {clock}", local.format("%-d %b %Y"))
+    }
+}
+
 pub fn time_ago(time: SystemTime) -> String {
     let secs = SystemTime::now().duration_since(time).map_or(0, |d| d.as_secs());
     match secs {
@@ -36,7 +53,7 @@ pub fn time_ago(time: SystemTime) -> String {
         60..3600 => format!("{} min ago", secs / 60),
         3600..86_400 => format!("{} h ago", secs / 3600),
         86_400..604_800 => format!("{} d ago", secs / 86_400),
-        _ => format_time(Some(time)),
+        _ => friendly_time(Some(time)),
     }
 }
 
@@ -49,14 +66,38 @@ pub fn human_duration(secs: u64) -> String {
     }
 }
 
+/// What sort of thing a file is, in words: "PNG image", "PDF document".
 pub fn type_label(is_dir: bool, ext: &str) -> String {
     if is_dir {
-        "Folder".to_owned()
-    } else if ext.is_empty() {
-        "File".to_owned()
-    } else {
-        format!("{} file", ext.to_uppercase())
+        return "Folder".to_owned();
     }
+    let whole = match ext {
+        "" => "File",
+        "pdf" => "PDF document",
+        "txt" | "log" => "Plain text",
+        "md" => "Markdown",
+        "doc" | "docx" => "Word document",
+        "xls" | "xlsx" => "Excel workbook",
+        "ppt" | "pptx" => "PowerPoint",
+        "exe" => "Application",
+        "msi" => "Installer",
+        "lnk" => "Shortcut",
+        "url" => "Web shortcut",
+        "html" | "htm" => "Web page",
+        _ => "",
+    };
+    if !whole.is_empty() {
+        return whole.to_owned();
+    }
+    let kind = match ext {
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "heic" | "tif" | "tiff" | "ico" | "svg" | "avif" => "image",
+        "mp3" | "wav" | "flac" | "m4a" | "aac" | "ogg" | "wma" | "opus" => "audio",
+        "mp4" | "mov" | "mkv" | "avi" | "wmv" | "webm" | "m4v" => "video",
+        "zip" | "7z" | "rar" | "gz" | "tar" | "tgz" | "bz2" | "xz" => "archive",
+        "rs" | "py" | "js" | "ts" | "c" | "cpp" | "h" | "cs" | "java" | "go" | "rb" | "php" | "swift" | "kt" => "source",
+        _ => "file",
+    };
+    format!("{} {kind}", ext.to_uppercase())
 }
 
 /// Shorten a long name in the middle, keeping the start and the extension.
@@ -166,5 +207,20 @@ mod tests {
         assert_eq!(human_duration(61), "2 min");
         assert_eq!(human_duration(3700), "1 h 1 min");
         assert_eq!(shorten("a-very-long-file-name.txt", 12), "a-very-….txt");
+    }
+
+    #[test]
+    fn dates_and_kinds_read_naturally() {
+        let now = SystemTime::now();
+        assert!(friendly_time(Some(now)).starts_with("Today, "));
+        let two_days = std::time::Duration::from_secs(2 * 86_400 + 60);
+        let older = friendly_time(Some(now - two_days));
+        assert!(!older.starts_with("Today") && !older.starts_with("Yesterday") && older.contains(", "));
+        assert_eq!(friendly_time(None), "");
+        assert_eq!(type_label(false, "png"), "PNG image");
+        assert_eq!(type_label(false, "pdf"), "PDF document");
+        assert_eq!(type_label(false, "xyz"), "XYZ file");
+        assert_eq!(type_label(false, ""), "File");
+        assert_eq!(type_label(true, ""), "Folder");
     }
 }

@@ -59,6 +59,11 @@ pub(crate) enum Action {
     MoveCursor(i64, bool),
     /// Jump to the next name starting with these letters.
     TypeAhead(String),
+    /// Open up the folder at this entry in the list, or close it again.
+    ToggleFolder(usize),
+    /// Right arrow (true) or Left arrow (false) in the list: open up or
+    /// close the folder at the cursor, or step into or out of one.
+    Disclose(bool),
     /// Search the current folder and its subfolders for the filter text.
     Search,
     EndSearch,
@@ -228,6 +233,33 @@ impl App {
                     self.tab.pending_scroll = Some(pos);
                 }
             }
+            Action::ToggleFolder(idx) => self.toggle_folder(idx, ctx),
+            Action::Disclose(open) => {
+                let Some(pos) = self.tab.cursor else { return };
+                let Some(&idx) = self.tab.view.get(pos) else { return };
+                let e = &self.tab.entries[idx];
+                let is_open = e.is_dir && self.tab.expanded.contains(&e.path);
+                let depth = e.depth;
+                match (open, is_open) {
+                    (true, false) if e.is_dir => self.toggle_folder(idx, ctx),
+                    // Already open: step onto the first thing inside, if any.
+                    (true, true) => {
+                        if self.tab.view.get(pos + 1).is_some_and(|&next| self.tab.entries[next].depth > depth) {
+                            self.apply(Action::MoveCursor(1, false), ctx);
+                        }
+                    }
+                    (false, true) => self.toggle_folder(idx, ctx),
+                    // Inside an opened folder: step back up onto it.
+                    (false, false) if depth > 0 => {
+                        let parent = (0..pos).rev().find(|&p| self.tab.entries[self.tab.view[p]].depth < depth);
+                        if let Some(parent) = parent {
+                            self.select_row(parent);
+                            self.tab.pending_scroll = Some(parent);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             Action::SelectAll => self.tab.selected = self.tab.view.iter().copied().collect(),
             Action::ClearSelection => {
                 self.tab.selected.clear();
@@ -342,9 +374,9 @@ impl App {
                 }
                 if let Some(parent) = self.tab.cwd.parent() {
                     // Arrive with the folder we came out of selected.
-                    let came_from = self.tab.cwd.file_name().map(|n| n.to_string_lossy().into_owned());
+                    let came_from = self.tab.cwd.clone();
                     self.navigate(parent.to_path_buf(), ctx);
-                    self.tab.reselect = came_from.into_iter().collect();
+                    self.tab.reselect = vec![came_from];
                 }
             }
             Action::Back => self.step_history(-1, ctx),

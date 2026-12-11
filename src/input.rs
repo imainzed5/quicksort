@@ -153,6 +153,13 @@ impl App {
                 if grid {
                     arrow(Key::ArrowRight, 1);
                     arrow(Key::ArrowLeft, -1);
+                } else if !self.tab.at_home {
+                    if i.key_pressed(Key::ArrowRight) {
+                        actions.push(Action::Disclose(true));
+                    }
+                    if i.key_pressed(Key::ArrowLeft) {
+                        actions.push(Action::Disclose(false));
+                    }
                 }
                 if i.key_pressed(Key::PageDown) {
                     actions.push(Action::MoveCursor(20, shift));

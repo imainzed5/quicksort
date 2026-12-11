@@ -43,6 +43,9 @@ pub struct Entry {
     /// Which cached icon and thumbnail this entry uses (see `icons`).
     pub icon_key: String,
     pub thumb_key: String,
+    /// How deep inside an opened-up folder this entry is (0 = in the folder
+    /// being shown; see `spawn_children`).
+    pub depth: u8,
 }
 
 pub enum Msg {
@@ -85,8 +88,8 @@ pub enum Msg {
     Status(String),
     /// Something finished that Ctrl+Z can take back.
     Undoable(UndoOp),
-    /// A rename asked for by this tab worked (the new name) or did not.
-    Renamed(u64, Result<String, String>),
+    /// A rename asked for by this tab worked (where it is now) or did not.
+    Renamed(u64, Result<PathBuf, String>),
     /// A new folder or file was made for this tab; its name, so the tab can
     /// start renaming it straight away.
     Created(u64, Result<String, String>),
@@ -102,6 +105,8 @@ pub enum Msg {
     TreeInfo(PathBuf, u64, u64),
     /// Size of the folder at this row of this listing.
     FolderSize(u64, usize, u64),
+    /// What is inside a folder opened up in the list, for this listing.
+    Children(u64, PathBuf, Vec<Entry>),
 }
 
 pub struct DriveInfo {
@@ -332,7 +337,7 @@ fn make_entry(item: &fs::DirEntry, name: String, name_lower: String, found_in: S
     let stamp = modified.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
     Entry {
         hidden: md.as_ref().is_some_and(|m| is_hidden(m, &name)),
-        modified_text: util::format_time(modified),
+        modified_text: util::friendly_time(modified),
         type_text: util::type_label(is_dir, &ext),
         size_text: if is_dir { String::new() } else { util::human_size(size) },
         icon_key: crate::icons::icon_key(is_dir, &ext, &path),
@@ -345,6 +350,7 @@ fn make_entry(item: &fs::DirEntry, name: String, name_lower: String, found_in: S
         ext,
         is_dir,
         found_in,
+        depth: 0,
     }
 }
 
@@ -474,6 +480,36 @@ pub fn spawn_load(path: PathBuf, generation: u64, live: Arc<AtomicU64>, tx: Send
             let _ = tx.send(Msg::Batch(generation, batch));
         }
         finish(None);
+    });
+}
+
+/// List one folder opened up inside the list (its triangle clicked). The
+/// entries are `depth` levels in and arrive in one go; the tab drops them if
+/// it has moved on to another listing.
+pub fn spawn_children(
+    folder: PathBuf,
+    depth: u8,
+    generation: u64,
+    live: Arc<AtomicU64>,
+    tx: Sender<Msg>,
+    ctx: egui::Context,
+) {
+    thread::spawn(move || {
+        let mut found = Vec::new();
+        if let Ok(reader) = fs::read_dir(&folder) {
+            for item in reader.flatten() {
+                if live.load(Ordering::Relaxed) != generation {
+                    return;
+                }
+                let name = item.file_name().to_string_lossy().into_owned();
+                let lower = name.to_lowercase();
+                let mut entry = make_entry(&item, name, lower, String::new());
+                entry.depth = depth;
+                found.push(entry);
+            }
+        }
+        let _ = tx.send(Msg::Children(generation, folder, found));
+        ctx.request_repaint();
     });
 }
 
@@ -656,8 +692,8 @@ pub fn spawn_rename(from: PathBuf, to: PathBuf, tab_id: u64, tx: Sender<Msg>, ct
         let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let result = match rename_checked(&from, &to) {
             Ok(()) => {
-                let _ = tx.send(Msg::Undoable(UndoOp::Moved(vec![(from, to)])));
-                Ok(name)
+                let _ = tx.send(Msg::Undoable(UndoOp::Moved(vec![(from, to.clone())])));
+                Ok(to)
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(format!("\"{name}\" already exists")),
             Err(e) => Err(format!("Rename failed: {e}")),

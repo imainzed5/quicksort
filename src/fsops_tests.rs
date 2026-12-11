@@ -157,6 +157,23 @@ fn spelled(dir: &Path) -> Vec<String> {
 }
 
 #[test]
+fn an_opened_folder_lists_its_contents_one_level_in() {
+    let t = TempDir::new("children");
+    fs::create_dir(t.0.join("sub")).unwrap();
+    fs::write(t.0.join("sub").join("one.txt"), "1").unwrap();
+    fs::create_dir(t.0.join("sub").join("two")).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let live = Arc::new(AtomicU64::new(7));
+
+    spawn_children(t.0.join("sub"), 2, 7, live, tx, egui::Context::default());
+    let Msg::Children(7, folder, mut found) = next(&rx) else { panic!("no Children") };
+    assert_eq!(folder, t.0.join("sub"));
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    let seen: Vec<(&str, bool, u8)> = found.iter().map(|e| (e.name.as_str(), e.is_dir, e.depth)).collect();
+    assert_eq!(seen, [("one.txt", false, 2), ("two", true, 2)]);
+}
+
+#[test]
 fn rename_refuses_a_name_in_use_but_allows_new_capitals() {
     let t = TempDir::new("rename");
     fs::write(t.0.join("a.txt"), "a").unwrap();
@@ -170,8 +187,8 @@ fn rename_refuses_a_name_in_use_but_allows_new_capitals() {
 
     spawn_rename(t.0.join("a.txt"), t.0.join("A.TXT"), 5, tx.clone(), egui::Context::default());
     let Msg::Undoable(undo) = next(&rx) else { panic!("a rename can be undone") };
-    let Msg::Renamed(5, Ok(name)) = next(&rx) else { panic!("changing capitals is fine") };
-    assert_eq!(name, "A.TXT");
+    let Msg::Renamed(5, Ok(now)) = next(&rx) else { panic!("changing capitals is fine") };
+    assert_eq!(now, t.0.join("A.TXT"));
     assert!(spelled(&t.0).contains(&"A.TXT".to_owned()), "{:?}", spelled(&t.0));
 
     spawn_undo(undo, tx, egui::Context::default());

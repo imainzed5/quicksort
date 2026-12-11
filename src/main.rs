@@ -18,6 +18,7 @@ mod frame;
 mod fsops;
 mod icons;
 mod input;
+mod list;
 mod settings;
 mod shell;
 mod theme;
@@ -242,10 +243,17 @@ struct Tab {
     /// When `view` was last sorted, and whether entries have arrived since.
     sorted_at: Instant,
     view_stale: bool,
-    /// Names to select again once a refresh has finished.
-    reselect: Vec<String>,
+    /// Things to select again once a refresh has finished (and, for those
+    /// inside opened-up folders, once those folders are read again).
+    reselect: Vec<PathBuf>,
     /// A newly made item to start renaming once it shows up in the list.
     rename_after_load: Option<String>,
+    /// Folders opened up in the list (their triangle clicked), so that what
+    /// is inside shows indented under them.
+    expanded: HashSet<PathBuf>,
+    /// Folders whose contents this listing has asked a worker for (asked
+    /// once per listing; a refresh starts over).
+    requested: HashSet<PathBuf>,
 }
 
 impl Tab {
@@ -282,6 +290,8 @@ impl Tab {
             view_stale: false,
             reselect: Vec::new(),
             rename_after_load: None,
+            expanded: HashSet::new(),
+            requested: HashSet::new(),
         }
     }
 
@@ -350,6 +360,8 @@ struct App {
     sort: (SortKey, bool),
     grid_view: bool,
     grid_cols: usize,
+    /// Share of the list's width for Name, Date Modified, Size and Kind.
+    columns: [f32; 4],
     /// 0 = follow Windows, 1 = light, 2 = dark.
     theme: u8,
     preview: bool,
@@ -439,6 +451,40 @@ struct App {
     rx: mpsc::Receiver<Msg>,
 }
 
+/// The rows of a folder with what is inside its opened-up folders: each
+/// one's contents, sorted by `order`, go straight under it, and so on
+/// further down. `top` is already sorted; `inner` are the rows inside.
+fn nest_rows(
+    entries: &[Entry],
+    top: Vec<usize>,
+    inner: Vec<usize>,
+    expanded: &HashSet<PathBuf>,
+    order: &dyn Fn(&usize, &usize) -> std::cmp::Ordering,
+) -> Vec<usize> {
+    let mut inside: HashMap<&Path, Vec<usize>> = HashMap::new();
+    for i in inner {
+        if let Some(parent) = entries[i].path.parent() {
+            inside.entry(parent).or_default().push(i);
+        }
+    }
+    for rows in inside.values_mut() {
+        rows.sort_unstable_by(order);
+    }
+    let mut view = Vec::with_capacity(entries.len());
+    let mut stack: Vec<usize> = top.into_iter().rev().collect();
+    while let Some(i) = stack.pop() {
+        view.push(i);
+        let e = &entries[i];
+        if e.is_dir
+            && expanded.contains(&e.path)
+            && let Some(rows) = inside.get(e.path.as_path())
+        {
+            stack.extend(rows.iter().rev());
+        }
+    }
+    view
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, saved: Settings) -> Self {
         let ctx = &cc.egui_ctx;
@@ -509,6 +555,7 @@ impl App {
             sort: (SortKey::ALL[saved.sort_key as usize % 4], saved.sort_asc),
             grid_view: saved.grid_view,
             grid_cols: 1,
+            columns: list::DEFAULT_COLUMNS,
             theme: saved.theme,
             preview: saved.preview,
             folder_sizes: saved.folder_sizes,
@@ -770,7 +817,7 @@ impl App {
             // it stopped), so folder sizes that were cut short can go on.
             self.tab.live.store(self.tab.generation, Ordering::Relaxed);
             if self.folder_sizes && self.tab.search.is_none() {
-                self.start_folder_sizes(ctx);
+                self.start_folder_sizes(0, ctx);
             }
         }
         self.tab.path_edit = self.location_text();
@@ -906,6 +953,7 @@ impl App {
         self.tab.error = None;
         self.tab.note = None;
         self.tab.loading = true;
+        self.tab.requested.clear();
         self.tab.view_stale = false;
         self.tab.load_started = Instant::now();
         self.tab.load_time = None;
@@ -933,7 +981,7 @@ impl App {
         }
         if self.tab.reselect.is_empty() {
             self.tab.reselect =
-                self.tab.selected.iter().filter_map(|&i| self.tab.entries.get(i)).map(|e| e.name.clone()).collect();
+                self.tab.selected.iter().filter_map(|&i| self.tab.entries.get(i)).map(|e| e.path.clone()).collect();
         }
         self.load(ctx);
     }
@@ -1006,6 +1054,7 @@ impl App {
         self.tab.search = None;
         self.tab.reset_scroll = true;
         self.tab.reselect.clear();
+        self.tab.expanded.clear();
         self.load(ctx);
     }
 
@@ -1024,6 +1073,7 @@ impl App {
                 self.tab.search = None;
                 self.tab.reset_scroll = true;
                 self.tab.reselect.clear();
+                self.tab.expanded.clear();
                 self.load(ctx);
             }
         }
@@ -1040,9 +1090,8 @@ impl App {
             // A file given on the command line: show the folder it is in.
             PathKind::File if from_command_line => {
                 if let Some(parent) = path.parent() {
-                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
                     self.navigate(parent.to_path_buf(), ctx);
-                    self.tab.reselect = name.into_iter().collect();
+                    self.tab.reselect = vec![path];
                 }
             }
             PathKind::File => fsops::spawn_open(path, self.tx.clone(), ctx.clone()),
@@ -1059,15 +1108,13 @@ impl App {
         let filter = self.tab.filter.to_lowercase();
         let entries = &self.tab.entries;
         let show_hidden = self.show_hidden;
-        let mut view: Vec<usize> = (0..entries.len())
-            .filter(|&i| {
-                let e = &entries[i];
-                (show_hidden || !e.hidden) && (filter.is_empty() || e.name_lower.contains(&filter))
-            })
-            .collect();
+        let visible = |e: &Entry| (show_hidden || !e.hidden) && (filter.is_empty() || e.name_lower.contains(&filter));
+        // The rows the cursor and the anchor were on, to find them again.
+        let cursor = self.tab.cursor.and_then(|pos| self.tab.view.get(pos).copied());
+        let anchor = self.tab.anchor.and_then(|pos| self.tab.view.get(pos).copied());
 
         let (key, asc) = self.sort;
-        view.sort_unstable_by(|&a, &b| {
+        let order = |&a: &usize, &b: &usize| {
             let (a, b) = (&entries[a], &entries[b]);
             // Folders always come first, whatever the sort direction.
             b.is_dir.cmp(&a.is_dir).then_with(|| {
@@ -1080,13 +1127,48 @@ impl App {
                 };
                 if asc { ord } else { ord.reverse() }
             })
-        });
+        };
+
+        let mut top: Vec<usize> = (0..entries.len()).filter(|&i| entries[i].depth == 0 && visible(&entries[i])).collect();
+        top.sort_unstable_by(order);
+        let view = if self.tab.expanded.is_empty() || self.tab.search.is_some() {
+            top
+        } else {
+            let inner = (0..entries.len()).filter(|&i| entries[i].depth > 0 && visible(&entries[i])).collect();
+            nest_rows(entries, top, inner, &self.tab.expanded, &order)
+        };
+        self.tab.cursor = cursor.and_then(|idx| view.iter().position(|&i| i == idx));
+        self.tab.anchor = anchor.and_then(|idx| view.iter().position(|&i| i == idx));
         self.tab.view = view;
         self.tab.view_stamp = (key, asc, show_hidden);
         self.tab.sorted_at = Instant::now();
         self.tab.view_stale = false;
-        self.tab.cursor = None;
-        self.tab.anchor = None;
+    }
+
+    /// Open up a folder in the list, or close it again.
+    fn toggle_folder(&mut self, idx: usize, ctx: &egui::Context) {
+        let Some(e) = self.tab.entries.get(idx).filter(|e| e.is_dir) else { return };
+        if self.tab.search.is_some() {
+            return;
+        }
+        let (path, depth) = (e.path.clone(), e.depth);
+        if self.tab.expanded.remove(&path) {
+            // Whatever was selected inside goes out of sight, so it is no
+            // longer selected either.
+            let entries = &self.tab.entries;
+            self.tab.selected.retain(|&i| i == idx || !entries[i].path.starts_with(&path));
+        } else {
+            self.tab.expanded.insert(path.clone());
+            self.list_children(path, depth + 1, ctx);
+        }
+        self.rebuild_view();
+    }
+
+    fn list_children(&mut self, folder: PathBuf, depth: u8, ctx: &egui::Context) {
+        if self.tab.requested.insert(folder.clone()) {
+            let (generation, live) = (self.tab.generation, self.tab.live.clone());
+            fsops::spawn_children(folder, depth, generation, live, self.tx.clone(), ctx.clone());
+        }
     }
 
     /// Entries arrived for this tab, or its listing finished.
@@ -1103,22 +1185,12 @@ impl App {
             return;
         }
 
-        if !self.tab.reselect.is_empty() {
-            let names: HashSet<String> = std::mem::take(&mut self.tab.reselect).into_iter().collect();
-            self.tab.selected =
-                (0..self.tab.entries.len()).filter(|&i| names.contains(&self.tab.entries[i].name)).collect();
-            // A single item asked for by name (just renamed, or given on the
-            // command line) is also scrolled to.
-            if names.len() == 1
-                && let Some(pos) = self.tab.view.iter().position(|i| self.tab.selected.contains(i))
-            {
-                self.tab.cursor = Some(pos);
-                self.tab.anchor = Some(pos);
-                self.tab.pending_scroll = Some(pos);
-            }
-        }
+        self.apply_reselect();
         if let Some(name) = self.tab.rename_after_load.take()
-            && let Some(pos) = self.tab.view.iter().position(|&i| self.tab.entries[i].name == name)
+            && let Some(pos) = self.tab.view.iter().position(|&i| {
+                let e = &self.tab.entries[i];
+                e.depth == 0 && e.name == name
+            })
         {
             let idx = self.tab.view[pos];
             self.tab.selected = HashSet::from([idx]);
@@ -1131,16 +1203,80 @@ impl App {
             self.soft_reload(ctx);
             return;
         }
+        // Folders that were opened up before a refresh open up again.
+        if self.tab.search.is_none() && !self.tab.expanded.is_empty() {
+            let cwd = self.tab.cwd.clone();
+            let open: Vec<(PathBuf, u8)> = self
+                .tab
+                .expanded
+                .iter()
+                .filter(|path| !self.tab.requested.contains(*path))
+                .filter_map(|path| {
+                    let levels = path.strip_prefix(&cwd).ok()?.components().count();
+                    (levels > 0).then(|| (path.clone(), levels.min(255) as u8))
+                })
+                .collect();
+            for (folder, depth) in open {
+                self.list_children(folder, depth, ctx);
+            }
+        }
         if self.folder_sizes && self.tab.search.is_none() {
-            self.start_folder_sizes(ctx);
+            self.start_folder_sizes(0, ctx);
         }
     }
 
-    /// Fill in folder sizes: at once for those worked out recently, and by a
-    /// worker for the rest.
-    fn start_folder_sizes(&mut self, ctx: &egui::Context) {
+    /// Select again what was selected before a refresh, as it shows up.
+    fn apply_reselect(&mut self) {
+        if self.tab.reselect.is_empty() {
+            return;
+        }
+        let wanted = std::mem::take(&mut self.tab.reselect);
+        let single = wanted.len() == 1;
+        let entries = &self.tab.entries;
+        let mut missing = Vec::new();
+        for path in wanted {
+            match entries.iter().position(|e| e.path == path) {
+                Some(idx) => {
+                    self.tab.selected.insert(idx);
+                }
+                // Inside an opened-up folder still being read: try again
+                // when its contents arrive.
+                None if path.parent().is_some_and(|dir| self.tab.requested.contains(dir)) => missing.push(path),
+                None => {}
+            }
+        }
+        self.tab.reselect = missing;
+        // A single item asked for (just renamed, or given on the command
+        // line) is also scrolled to.
+        if single
+            && let Some(pos) = self.tab.view.iter().position(|i| self.tab.selected.contains(i))
+        {
+            self.tab.cursor = Some(pos);
+            self.tab.anchor = Some(pos);
+            self.tab.pending_scroll = Some(pos);
+        }
+    }
+
+    /// What is inside a folder opened up in the list has been read.
+    fn children_arrived(&mut self, folder: PathBuf, mut found: Vec<Entry>, ctx: &egui::Context) {
+        // Asked for once per listing, so never a second copy.
+        if !self.tab.requested.contains(&folder) || found.is_empty() {
+            return;
+        }
+        let first_new = self.tab.entries.len();
+        self.tab.entries.append(&mut found);
+        self.rebuild_view();
+        self.apply_reselect();
+        if self.folder_sizes {
+            self.start_folder_sizes(first_new, ctx);
+        }
+    }
+
+    /// Fill in folder sizes (of the folders listed from row `from` on): at
+    /// once for those worked out recently, and by a worker for the rest.
+    fn start_folder_sizes(&mut self, from: usize, ctx: &egui::Context) {
         let mut todo = Vec::new();
-        for (row, e) in self.tab.entries.iter_mut().enumerate().filter(|(_, e)| e.is_dir) {
+        for (row, e) in self.tab.entries.iter_mut().enumerate().skip(from).filter(|(_, e)| e.is_dir) {
             match self.size_cache.get(&e.path) {
                 Some((bytes, at)) => {
                     e.size = *bytes;
@@ -1292,10 +1428,11 @@ impl App {
                 Msg::Status(text) => self.status = text,
                 Msg::Undoable(op) => self.push_undo(op),
                 Msg::Renamed(tab_id, result) => match result {
-                    Ok(name) => {
+                    Ok(path) => {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
                         self.status = format!("Renamed to {name}");
                         if let Some(right) = self.side_of_tab(tab_id) {
-                            self.pane_mut(right).reselect = vec![name];
+                            self.pane_mut(right).reselect = vec![path];
                         }
                         self.files_changed(ctx);
                     }
@@ -1326,6 +1463,11 @@ impl App {
                     }
                 }
                 Msg::PreviewText(path, text) => self.preview_text = Some((path, text)),
+                Msg::Children(generation, folder, found) => {
+                    if let Some(right) = self.side_of_listing(generation) {
+                        self.in_pane(right, |app| app.children_arrived(folder, found, ctx));
+                    }
+                }
                 Msg::TreeInfo(path, bytes, files) => {
                     self.size_cache.insert(path.clone(), (bytes, Instant::now()));
                     self.tree_info = Some((path, bytes, files));
@@ -1553,6 +1695,60 @@ mod tests {
         let mut dirs = BatchRename::new(vec![(PathBuf::from(r"C:\d\v1.2"), "v1.2".to_owned(), true)]);
         dirs.pattern = "{name}-old".to_owned();
         assert_eq!(dirs.new_name(0), "v1.2-old");
+    }
+
+    fn entry(path: &str, is_dir: bool, depth: u8) -> Entry {
+        let path = PathBuf::from(path);
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        Entry {
+            name_lower: name.to_lowercase(),
+            name,
+            path,
+            ext: String::new(),
+            is_dir,
+            hidden: false,
+            size: 0,
+            modified: None,
+            found_in: String::new(),
+            modified_text: String::new(),
+            type_text: String::new(),
+            size_text: String::new(),
+            icon_key: String::new(),
+            thumb_key: String::new(),
+            depth,
+        }
+    }
+
+    #[test]
+    fn opened_folders_show_their_contents_sorted_underneath() {
+        let entries = vec![
+            entry(r"C:\d\b", true, 0),
+            entry(r"C:\d\a", true, 0),
+            entry(r"C:\d\z.txt", false, 0),
+            entry(r"C:\d\a\y.txt", false, 1),
+            entry(r"C:\d\a\inner", true, 1),
+            entry(r"C:\d\a\inner\deep.txt", false, 2),
+            entry(r"C:\d\b\x.txt", false, 1),
+        ];
+        let by_name = |a: &usize, b: &usize| entries[*a].name_lower.cmp(&entries[*b].name_lower);
+        let top = vec![1, 0, 2];
+        let inner = vec![3, 4, 5, 6];
+        let names = |view: Vec<usize>| view.into_iter().map(|i| entries[i].name.as_str()).collect::<Vec<_>>();
+
+        // Only `a` is open: its contents, sorted, sit under it; `b`'s stay hidden.
+        let open = HashSet::from([PathBuf::from(r"C:\d\a")]);
+        assert_eq!(names(nest_rows(&entries, top.clone(), inner.clone(), &open, &by_name)), ["a", "inner", "y.txt", "b", "z.txt"]);
+
+        // Opening `inner` too shows its file one level further in.
+        let open = HashSet::from([PathBuf::from(r"C:\d\a"), PathBuf::from(r"C:\d\a\inner")]);
+        assert_eq!(
+            names(nest_rows(&entries, top.clone(), inner.clone(), &open, &by_name)),
+            ["a", "inner", "deep.txt", "y.txt", "b", "z.txt"]
+        );
+
+        // A folder inside a closed one stays hidden even when marked open.
+        let open = HashSet::from([PathBuf::from(r"C:\d\a\inner"), PathBuf::from(r"C:\d\b")]);
+        assert_eq!(names(nest_rows(&entries, top, inner, &open, &by_name)), ["a", "b", "x.txt", "z.txt"]);
     }
 
     #[test]

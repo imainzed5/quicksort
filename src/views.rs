@@ -9,7 +9,6 @@ use std::{
 };
 
 use eframe::egui::{self, Rect, Sense, pos2, vec2};
-use egui_extras::{Column, TableBuilder};
 
 use crate::{
     App, Rename, SortKey,
@@ -841,270 +840,44 @@ impl App {
             self.rebuild_view();
         }
         if dual {
-            // With two panes, say where each one is and which is in use.
+            // With two panes, a header over each says where it is; the one
+            // in use has its folder drawn in the accent and a line under it.
+            let p = Palette::of(ui);
             let focused = self.in_right == self.focus_right;
-            let top = ui.max_rect();
+            let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+            ui.painter().rect_filled(bar, 0.0, p.bar);
+            ui.painter().hline(bar.x_range(), bar.max.y - 0.5, egui::Stroke::new(1.0, p.line));
             if focused {
-                let stroke = egui::Stroke::new(2.0, ui.visuals().selection.bg_fill);
-                ui.painter().hline(top.x_range(), top.top() + 1.0, stroke);
+                let under = Rect::from_min_max(pos2(bar.min.x, bar.max.y - 2.0), bar.max);
+                ui.painter().rect_filled(under, 0.0, p.accent);
             }
-            ui.add_space(4.0);
-            let text = egui::RichText::new(util::shorten(&self.location_text(), 64));
-            let text = if focused { text.strong() } else { text.weak() };
-            ui.add(egui::Label::new(text).selectable(false).truncate());
+            let y = bar.center().y;
+            let folder = Rect::from_center_size(pos2(bar.min.x + 20.0, y), vec2(16.0, 13.0));
+            let tint = if focused { p.accent } else { p.muted };
+            theme::tinted_folder(ui.painter(), folder, tint, None);
+            let name = if self.tab.at_home { "Home".to_owned() } else { folder_name(&self.tab.cwd) };
+            let font = if focused { theme::semibold(13.0) } else { theme::body(13.0) };
+            let color = if focused { p.fg } else { p.muted };
+            let title = theme::text_left(ui.painter(), bar.min.x + 36.0, y, &name, font, color, bar.width() * 0.5);
+            if !self.tab.at_home {
+                let room = bar.max.x - title.max.x - 20.0;
+                let place = self.tab.cwd.parent().map(|p| p.display().to_string()).unwrap_or_default();
+                theme::text_left(ui.painter(), title.max.x + 10.0, y, &place, theme::body(11.5), p.muted, room);
+            }
         }
         if let Some(note) = &self.tab.note {
-            ui.weak(note);
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                ui.weak(note);
+            });
         }
         if self.tab.at_home {
             self.dashboard(ui, actions);
         } else if self.grid_view {
             self.file_grid(ui, actions);
         } else {
-            self.file_table(ui, actions, dual);
+            self.file_list(ui, actions);
         }
-    }
-
-    fn file_table(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>, dual: bool) {
-        if let Some(err) = &self.tab.error {
-            ui.colored_label(ui.visuals().error_fg_color, format!("Can't read this folder: {err}"));
-        }
-
-        let mods = ui.input(|i| i.modifiers);
-        let mut table = TableBuilder::new(ui)
-            .striped(true)
-            .resizable(true)
-            .sense(egui::Sense::click_and_drag())
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::remainder().at_least(if dual { 140.0 } else { 220.0 }).clip(true))
-            .column(Column::initial(140.0).clip(true))
-            .column(Column::initial(if dual { 80.0 } else { 110.0 }).clip(true))
-            .column(Column::initial(90.0).clip(true))
-            .min_scrolled_height(0.0)
-            // Each tab keeps its own scroll position.
-            .id_salt(self.tab.id);
-        if std::mem::take(&mut self.tab.reset_scroll) {
-            table = table.vertical_scroll_offset(0.0);
-        }
-        if let Some(pos) = self.tab.pending_scroll.take() {
-            table = table.scroll_to_row(pos, None);
-        }
-
-        let menu = MenuInfo {
-            has_clipboard: self.clipboard_has_files(),
-            dual: self.pane2.is_some(),
-            pinned: &self.pinned,
-            cwd: &self.tab.cwd,
-        };
-        let entries = &self.tab.entries;
-        let view = &self.tab.view;
-        let selected = &self.tab.selected;
-        let rename = &mut self.tab.rename;
-        let icons = &mut self.icons;
-        let zones = &mut self.drop_zones;
-        let (sort_key, sort_asc) = self.sort;
-
-        table
-            .header(24.0, |mut header| {
-                for (label, key) in [
-                    ("Name", SortKey::Name),
-                    ("Date modified", SortKey::Modified),
-                    ("Type", SortKey::Type),
-                    ("Size", SortKey::Size),
-                ] {
-                    header.col(|ui| {
-                        let arrow = match (sort_key == key, sort_asc) {
-                            (false, _) => "",
-                            (true, true) => "  ⏶",
-                            (true, false) => "  ⏷",
-                        };
-                        let text = egui::RichText::new(format!("{label}{arrow}")).strong();
-                        if ui.add(egui::Button::new(text).frame(false)).clicked() {
-                            actions.push(Action::SortBy(key));
-                        }
-                    });
-                }
-            })
-            .body(|body| {
-                body.rows(22.0, view.len(), |mut row| {
-                    let pos = row.index();
-                    let idx = view[pos];
-                    let e = &entries[idx];
-                    let is_selected = selected.contains(&idx);
-                    row.set_selected(is_selected);
-
-                    row.col(|ui| {
-                        // The real Windows icon once it has been fetched; a
-                        // plain symbol until then.
-                        match icons.get(&e.icon_key, &e.path, icons::ICON_PX, true) {
-                            Some(icon) => {
-                                let sized = egui::load::SizedTexture::new(icon.id(), [16.0, 16.0]);
-                                ui.add(egui::Image::new(sized));
-                            }
-                            None => {
-                                ui.label(if e.is_dir { "📁" } else { "📄" });
-                            }
-                        }
-                        match rename.as_mut().filter(|r| r.idx == idx) {
-                            Some(r) => rename_box(ui, r, e.is_dir, f32::INFINITY, actions),
-                            None => {
-                                let mut text = egui::RichText::new(&e.name);
-                                if e.hidden {
-                                    text = text.weak();
-                                }
-                                ui.add(egui::Label::new(text).selectable(false).truncate());
-                                if !e.found_in.is_empty() {
-                                    let place = egui::RichText::new(&e.found_in).small().weak();
-                                    ui.add(egui::Label::new(place).selectable(false).truncate());
-                                }
-                            }
-                        }
-                    });
-                    // The texts of these columns were written when the entry
-                    // was read, not here on every frame.
-                    row.col(|ui| {
-                        ui.add(egui::Label::new(&e.modified_text).selectable(false));
-                    });
-                    row.col(|ui| {
-                        ui.add(egui::Label::new(&e.type_text).selectable(false).truncate());
-                    });
-                    row.col(|ui| {
-                        if !e.size_text.is_empty() {
-                            ui.add(egui::Label::new(&e.size_text).selectable(false));
-                        }
-                    });
-
-                    let resp = row.response();
-                    entry_interactions(&resp, e, idx, pos, is_selected, mods, &menu, actions, zones);
-                });
-            });
-
-        // Empty space under the list.
-        let rest = ui.available_rect_before_wrap();
-        let bg = ui.interact(rest, ui.id().with("list_background"), egui::Sense::click());
-        background_interactions(&bg, &menu, actions);
-    }
-
-    /// The same folder as large tiles with thumbnails.
-    fn file_grid(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        if let Some(err) = &self.tab.error {
-            ui.colored_label(ui.visuals().error_fg_color, format!("Can't read this folder: {err}"));
-        }
-        const CELL: egui::Vec2 = egui::vec2(116.0, 124.0);
-        const PICTURE: f32 = 84.0;
-
-        let mods = ui.input(|i| i.modifiers);
-        let cols = ((ui.available_width() / CELL.x).floor() as usize).max(1);
-        // The arrow keys move by this many; they belong to the pane in use.
-        if self.in_right == self.focus_right {
-            self.grid_cols = cols;
-        }
-        let count = self.tab.view.len();
-        let rows = count.div_ceil(cols);
-
-        let mut area = egui::ScrollArea::vertical().id_salt(("grid", self.tab.id)).auto_shrink(false);
-        if std::mem::take(&mut self.tab.reset_scroll) {
-            area = area.vertical_scroll_offset(0.0);
-        }
-        let scroll_to = self.tab.pending_scroll.take();
-
-        let menu = MenuInfo {
-            has_clipboard: self.clipboard_has_files(),
-            dual: self.pane2.is_some(),
-            pinned: &self.pinned,
-            cwd: &self.tab.cwd,
-        };
-        let entries = &self.tab.entries;
-        let view = &self.tab.view;
-        let selected = &self.tab.selected;
-        let rename = &mut self.tab.rename;
-        let icons = &mut self.icons;
-        let zones = &mut self.drop_zones;
-
-        area.show_viewport(ui, |ui, viewport| {
-            // Reserve the full height, but only build the tiles in view.
-            ui.set_height(rows as f32 * CELL.y);
-            ui.set_width(ui.available_width());
-            let origin = ui.max_rect().min;
-            let cell_rect = |pos: usize| {
-                let (row, col) = (pos / cols, pos % cols);
-                egui::Rect::from_min_size(origin + egui::vec2(col as f32 * CELL.x, row as f32 * CELL.y), CELL)
-            };
-            if let Some(pos) = scroll_to.filter(|&p| p < count) {
-                ui.scroll_to_rect(cell_rect(pos), None);
-            }
-
-            let bg = ui.interact(
-                viewport.translate(origin.to_vec2()),
-                ui.id().with("grid_background"),
-                egui::Sense::click(),
-            );
-            background_interactions(&bg, &menu, actions);
-
-            let first_row = (viewport.min.y / CELL.y).floor().max(0.0) as usize;
-            let last_row = ((viewport.max.y / CELL.y).ceil().max(0.0) as usize).min(rows);
-            for pos in (first_row * cols)..(last_row * cols).min(count) {
-                let idx = view[pos];
-                let e = &entries[idx];
-                let is_selected = selected.contains(&idx);
-                let rect = cell_rect(pos);
-                let resp = ui.interact(rect, ui.id().with(("cell", idx)), egui::Sense::click_and_drag());
-
-                if is_selected {
-                    ui.painter().rect_filled(rect.shrink(2.0), 6.0, ui.visuals().selection.bg_fill);
-                } else if resp.hovered() {
-                    ui.painter().rect_filled(rect.shrink(2.0), 6.0, ui.visuals().faint_bg_color);
-                }
-
-                // Picture: a thumbnail of the contents where Windows can make
-                // one, otherwise the file's icon.
-                let picture_box = egui::Rect::from_center_size(
-                    rect.center_top() + egui::vec2(0.0, 8.0 + PICTURE / 2.0),
-                    egui::Vec2::splat(PICTURE),
-                );
-                match icons.get(&e.thumb_key, &e.path, icons::THUMB_PX, false) {
-                    Some(picture) => {
-                        let size = picture.size_vec2();
-                        let fit = size * (PICTURE / size.x.max(size.y)).min(1.0);
-                        let sized = egui::load::SizedTexture::new(picture.id(), fit);
-                        egui::Image::new(sized).paint_at(ui, egui::Rect::from_center_size(picture_box.center(), fit));
-                    }
-                    None => {
-                        ui.painter().text(
-                            picture_box.center(),
-                            egui::Align2::CENTER_CENTER,
-                            if e.is_dir { "📁" } else { "📄" },
-                            egui::FontId::proportional(40.0),
-                            ui.visuals().weak_text_color(),
-                        );
-                    }
-                }
-
-                let name_rect = egui::Rect::from_min_max(
-                    egui::pos2(rect.min.x + 4.0, picture_box.max.y + 4.0),
-                    egui::pos2(rect.max.x - 4.0, rect.max.y - 4.0),
-                );
-                match rename.as_mut().filter(|r| r.idx == idx) {
-                    Some(r) => {
-                        ui.scope_builder(egui::UiBuilder::new().max_rect(name_rect), |ui| {
-                            rename_box(ui, r, e.is_dir, name_rect.width(), actions);
-                        });
-                    }
-                    None => {
-                        let mut text = egui::RichText::new(&e.name);
-                        if is_selected {
-                            text = text.color(ui.visuals().selection.stroke.color);
-                        } else if e.hidden {
-                            text = text.weak();
-                        }
-                        ui.put(name_rect, egui::Label::new(text).selectable(false).truncate())
-                            .on_hover_text(&e.name);
-                    }
-                }
-
-                entry_interactions(&resp, e, idx, pos, is_selected, mods, &menu, actions, zones);
-            }
-        });
     }
 
     // ---- preview pane ----------------------------------------------------
@@ -1223,10 +996,15 @@ impl App {
             if self.tab.search.is_some() { "Searching… (Esc to stop)".to_owned() } else { "Loading…".to_owned() }
         } else {
             let shown = self.tab.view.len();
+            // What is inside opened-up folders is not counted as this
+            // folder's items.
+            let entries = &self.tab.entries;
+            let top = self.tab.view.iter().filter(|&&i| entries[i].depth == 0).count();
+            let total = entries.iter().filter(|e| e.depth == 0).count();
             let mut text = match (&self.tab.search, self.tab.selected.len()) {
                 (Some(_), 0) => format!("{shown} result{}", if shown == 1 { "" } else { "s" }),
-                (None, 0) if shown != self.tab.entries.len() => format!("{shown} of {} items", self.tab.entries.len()),
-                (None, 0) => format!("{shown} item{}", if shown == 1 { "" } else { "s" }),
+                (None, 0) if top != total => format!("{top} of {total} items"),
+                (None, 0) => format!("{top} item{}", if top == 1 { "" } else { "s" }),
                 (_, picked) => format!("{picked} of {shown} selected"),
             };
             text += free.as_deref().unwrap_or("");
@@ -1364,7 +1142,7 @@ fn select_text(ctx: &egui::Context, id: egui::Id, from: usize, to: usize) {
 }
 
 /// The text box used while renaming, in the list or the grid.
-fn rename_box(ui: &mut egui::Ui, rename: &mut Rename, is_dir: bool, width: f32, actions: &mut Vec<Action>) {
+pub(crate) fn rename_box(ui: &mut egui::Ui, rename: &mut Rename, is_dir: bool, width: f32, actions: &mut Vec<Action>) {
     let edit = ui.add(egui::TextEdit::singleline(&mut rename.text).desired_width(width));
     if rename.focus {
         edit.request_focus();
@@ -1386,18 +1164,18 @@ fn rename_box(ui: &mut egui::Ui, rename: &mut Rename, is_dir: bool, width: f32, 
 }
 
 /// What the right-click menus need to know about the pane they are in.
-struct MenuInfo<'a> {
-    has_clipboard: bool,
+pub(crate) struct MenuInfo<'a> {
+    pub has_clipboard: bool,
     /// The window is split, so "to other pane" makes sense.
-    dual: bool,
-    pinned: &'a [PathBuf],
-    cwd: &'a Path,
+    pub dual: bool,
+    pub pinned: &'a [PathBuf],
+    pub cwd: &'a Path,
 }
 
 /// Clicks, drags and the right-click menu for one entry, shared by the list
 /// and the grid. Folders are also noted as places a drag can be dropped.
 #[allow(clippy::too_many_arguments)]
-fn entry_interactions(
+pub(crate) fn entry_interactions(
     resp: &egui::Response,
     e: &Entry,
     idx: usize,
@@ -1479,7 +1257,7 @@ fn entry_interactions(
 }
 
 /// Clicks and the right-click menu on the empty part of a folder view.
-fn background_interactions(bg: &egui::Response, menu: &MenuInfo, actions: &mut Vec<Action>) {
+pub(crate) fn background_interactions(bg: &egui::Response, menu: &MenuInfo, actions: &mut Vec<Action>) {
     if bg.clicked() {
         actions.push(Action::ClearSelection);
     }
