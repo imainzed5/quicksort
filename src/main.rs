@@ -536,6 +536,19 @@ struct App {
     rx: mpsc::Receiver<Msg>,
 }
 
+/// The folders opened up in `folder`'s list that can be seen: every folder
+/// between it and them is open too.
+fn open_folders(folder: &Path, expanded: &HashSet<PathBuf>) -> Vec<PathBuf> {
+    let mut open: Vec<PathBuf> = expanded
+        .iter()
+        .filter(|p| p.starts_with(folder) && p.as_path() != folder)
+        .filter(|p| p.ancestors().skip(1).take_while(|a| *a != folder).all(|a| expanded.contains(a)))
+        .cloned()
+        .collect();
+    open.sort();
+    open
+}
+
 /// The rows of a folder with what is inside its opened-up folders: each
 /// one's contents, sorted by `order`, go straight under it, and so on
 /// further down. `top` is already sorted; `inner` are the rows inside.
@@ -830,7 +843,7 @@ impl App {
             Some(gone) => {
                 gone.stop_listing();
                 if let Ok(mut watched) = self.watched.lock() {
-                    watched.retain(|(tab, _, _)| *tab != gone.id);
+                    watched.retain(|w| w.tab != gone.id);
                 }
                 self.focus_right = false;
             }
@@ -845,11 +858,13 @@ impl App {
     }
 
     /// Tell the folder watcher what this tab is showing (None = nothing).
+    /// Along with the folder, the folders opened up inside it are watched.
     fn watch(&self, folder: Option<PathBuf>) {
+        let open = folder.as_deref().map(|f| open_folders(f, &self.tab.expanded)).unwrap_or_default();
         if let Ok(mut watched) = self.watched.lock() {
-            watched.retain(|(tab, _, _)| *tab != self.tab.id);
+            watched.retain(|w| w.tab != self.tab.id);
             if let Some(folder) = folder {
-                watched.push((self.tab.id, folder, self.tab.generation));
+                watched.push(watch::Wanted { tab: self.tab.id, folder, open, generation: self.tab.generation });
             }
         }
     }
@@ -1295,6 +1310,7 @@ impl App {
             self.list_children(path, depth + 1, ctx);
         }
         self.rebuild_view();
+        self.watch(Some(self.tab.cwd.clone()));
     }
 
     fn list_children(&mut self, folder: PathBuf, depth: u8, ctx: &egui::Context) {
@@ -1803,6 +1819,16 @@ mod tests {
 
     fn batch(names: &[&str]) -> BatchRename {
         BatchRename::new(names.iter().map(|n| (PathBuf::from(r"C:\dir").join(n), (*n).to_owned(), false)).collect())
+    }
+
+    #[test]
+    fn only_folders_in_sight_count_as_open() {
+        let dir = PathBuf::from(r"C:\work");
+        let expanded: HashSet<PathBuf> =
+            [r"C:\work\a", r"C:\work\a\b", r"C:\work\c\d", r"C:\other\e"].iter().map(PathBuf::from).collect();
+        // c\d is open, but c is closed, so d is out of sight.
+        assert_eq!(open_folders(&dir, &expanded), vec![dir.join("a"), dir.join(r"a\b")]);
+        assert!(open_folders(&dir, &HashSet::new()).is_empty());
     }
 
     #[test]

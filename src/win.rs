@@ -43,9 +43,20 @@ unsafe extern "system" {
     fn GlobalSize(mem: HANDLE) -> usize;
     fn GetLogicalDrives() -> u32;
     fn GetDiskFreeSpaceExW(dir: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
-    fn FindFirstChangeNotificationW(path: *const u16, subtree: i32, filter: u32) -> HANDLE;
-    fn FindNextChangeNotification(handle: HANDLE) -> i32;
-    fn FindCloseChangeNotification(handle: HANDLE) -> i32;
+    fn ReadDirectoryChangesW(
+        dir: HANDLE,
+        buffer: *mut c_void,
+        len: u32,
+        subtree: i32,
+        filter: u32,
+        returned: *mut u32,
+        overlapped: *mut OVERLAPPED,
+        routine: *mut c_void,
+    ) -> i32;
+    fn GetOverlappedResult(file: HANDLE, overlapped: *mut OVERLAPPED, bytes: *mut u32, wait: i32) -> i32;
+    fn CancelIoEx(file: HANDLE, overlapped: *mut OVERLAPPED) -> i32;
+    fn CreateEventW(security: *mut c_void, manual_reset: i32, initial: i32, name: *const u16) -> HANDLE;
+    fn ResetEvent(event: HANDLE) -> i32;
     fn WaitForMultipleObjects(count: u32, handles: *const HANDLE, wait_all: i32, millis: u32) -> u32;
     fn GetDriveTypeW(root: *const u16) -> u32;
     fn GetVolumeInformationW(
@@ -457,45 +468,154 @@ pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
 
 // ---- change notifications -------------------------------------------------
 
-/// Windows tells us through this when anything in a folder changes: files
-/// added, removed, renamed, written to or resized. Closed again on drop.
-pub struct ChangeWatch(HANDLE);
-// SAFETY: a change-notification handle may be used from any thread.
-unsafe impl Send for ChangeWatch {}
+/// Windows tells us through this when anything in a folder or the folders
+/// inside it changes: files added, removed, renamed, written to or resized.
+/// Only the folder itself is held open, so the folders inside it can still
+/// be renamed, moved and deleted. Closed again on drop.
+pub struct DirWatch {
+    dir: HANDLE,
+    // Boxed: Windows writes into these while a read is pending, so they
+    // must stay where they are.
+    overlapped: Box<OVERLAPPED>,
+    buffer: Box<[u32]>,
+    /// A read is pending.
+    armed: bool,
+}
+// SAFETY: the handles may be used from any thread, and the boxes go with them.
+unsafe impl Send for DirWatch {}
 
-impl ChangeWatch {
+#[repr(C)]
+struct OVERLAPPED {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    event: HANDLE,
+}
+
+/// What a folder watch saw.
+#[derive(Debug, PartialEq)]
+pub enum Seen {
+    /// These items changed: paths from the watched folder, such as "a.txt"
+    /// or "sub\b.txt".
+    Items(Vec<PathBuf>),
+    /// More changed than Windows could list: anything may have.
+    Lots,
+}
+
+impl DirWatch {
     pub fn new(folder: &Path) -> Option<Self> {
+        const FILE_LIST_DIRECTORY: u32 = 1;
+        const SHARE_ALL: u32 = 1 | 2 | 4;
+        const OPEN_EXISTING: u32 = 3;
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000; // needed to open a folder
+        const OVERLAPPED_IO: u32 = 0x4000_0000;
+        let wide = wide(folder);
+        // SAFETY: valid NUL-terminated string; each handle is checked, and
+        // closed by Drop once it is in the struct.
+        unsafe {
+            let flags = BACKUP_SEMANTICS | OVERLAPPED_IO;
+            let dir = CreateFileW(wide.as_ptr(), FILE_LIST_DIRECTORY, SHARE_ALL, null_mut(), OPEN_EXISTING, flags, null_mut());
+            if dir as isize == -1 {
+                return None;
+            }
+            let event = CreateEventW(null_mut(), 1, 0, null_mut());
+            if event.is_null() {
+                CloseHandle(dir);
+                return None;
+            }
+            let overlapped = Box::new(OVERLAPPED { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event });
+            // 32 KB: well under the 64 KB a network share allows.
+            let buffer = vec![0u32; 8 * 1024].into_boxed_slice();
+            let mut watch = Self { dir, overlapped, buffer, armed: false };
+            watch.arm().then_some(watch)
+        }
+    }
+
+    /// Ask Windows for the next batch of changes.
+    fn arm(&mut self) -> bool {
         const NAMES: u32 = 0x1 | 0x2; // file names and folder names
         const SIZE: u32 = 0x8;
         const LAST_WRITE: u32 = 0x10;
-        let wide = wide(folder);
-        // SAFETY: valid NUL-terminated string; an invalid handle means failure.
-        let handle = unsafe { FindFirstChangeNotificationW(wide.as_ptr(), 0, NAMES | SIZE | LAST_WRITE) };
-        (!handle.is_null() && handle as isize != -1).then_some(Self(handle))
+        let bytes = (self.buffer.len() * 4) as u32;
+        // SAFETY: the handles are open, and the buffer and OVERLAPPED are
+        // boxed and outlive the read (Drop waits for it to end).
+        unsafe {
+            ResetEvent(self.overlapped.event);
+            let (buffer, overlapped) = (self.buffer.as_mut_ptr().cast(), &mut *self.overlapped as *mut OVERLAPPED);
+            let filter = NAMES | SIZE | LAST_WRITE;
+            self.armed = ReadDirectoryChangesW(self.dir, buffer, bytes, 1, filter, null_mut(), overlapped, null_mut()) != 0;
+        }
+        self.armed
     }
 
-    /// Start listening for the next change (call after each one reported).
-    pub fn rearm(&self) {
-        // SAFETY: the handle is open.
-        unsafe { FindNextChangeNotification(self.0) };
+    /// Once `wait_for_change` has picked this watch: what changed. Listens
+    /// for the next change too. None if the folder can no longer be watched
+    /// (it was deleted, say).
+    pub fn take(&mut self) -> Option<Seen> {
+        let mut bytes = 0u32;
+        // SAFETY: the read has completed (its event fired), so the buffer is ours.
+        let done = unsafe { GetOverlappedResult(self.dir, &mut *self.overlapped, &mut bytes, 0) } != 0;
+        self.armed = false;
+        if !done {
+            return None;
+        }
+        let seen = match bytes as usize {
+            0 => Seen::Lots,
+            len => {
+                // SAFETY: a u32 slice seen as the bytes it is made of.
+                let raw = unsafe { std::slice::from_raw_parts(self.buffer.as_ptr().cast::<u8>(), self.buffer.len() * 4) };
+                Seen::Items(changed_names(&raw[..len.min(raw.len())]))
+            }
+        };
+        self.arm().then_some(seen)
     }
 }
 
-impl Drop for ChangeWatch {
+impl Drop for DirWatch {
     fn drop(&mut self) {
-        // SAFETY: opened by FindFirstChangeNotificationW and closed only here.
-        unsafe { FindCloseChangeNotification(self.0) };
+        // SAFETY: the handles were opened in new() and are closed only here.
+        // A pending read is cancelled and waited for first, so Windows is
+        // done with the buffer before it is freed.
+        unsafe {
+            if self.armed {
+                CancelIoEx(self.dir, &mut *self.overlapped);
+                let mut bytes = 0u32;
+                GetOverlappedResult(self.dir, &mut *self.overlapped, &mut bytes, 1);
+            }
+            CloseHandle(self.overlapped.event);
+            CloseHandle(self.dir);
+        }
     }
+}
+
+/// The names in a list of FILE_NOTIFY_INFORMATION records: each is the
+/// offset of the next one, what happened, the name's length in bytes, then
+/// the name in UTF-16.
+fn changed_names(raw: &[u8]) -> Vec<PathBuf> {
+    let word = |at: usize| raw.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let mut names = Vec::new();
+    let mut at = 0;
+    while let (Some(next), Some(len)) = (word(at), word(at + 8)) {
+        let Some(name) = raw.get(at + 12..at + 12 + len) else { break };
+        let units: Vec<u16> = name.as_chunks::<2>().0.iter().map(|&pair| u16::from_le_bytes(pair)).collect();
+        names.push(PathBuf::from(std::ffi::OsString::from_wide(&units)));
+        if next == 0 {
+            break;
+        }
+        at += next;
+    }
+    names
 }
 
 /// Wait up to `millis` for any of `watches` to report a change; returns the
 /// index of one that did.
-pub fn wait_for_change(watches: &[&ChangeWatch], millis: u32) -> Option<usize> {
+pub fn wait_for_change(watches: &[&DirWatch], millis: u32) -> Option<usize> {
     if watches.is_empty() {
         std::thread::sleep(std::time::Duration::from_millis(millis as u64));
         return None;
     }
-    let handles: Vec<HANDLE> = watches.iter().take(64).map(|w| w.0).collect();
+    let handles: Vec<HANDLE> = watches.iter().take(64).map(|w| w.overlapped.event).collect();
     // SAFETY: every handle is open for the length of the call.
     let hit = unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, millis) };
     ((hit as usize) < handles.len()).then_some(hit as usize)
@@ -611,6 +731,63 @@ mod tests {
         String::from_utf16_lossy(&units[..units.len() - 1])
     }
 
+    /// FILE_NOTIFY_INFORMATION records as Windows writes them: each starts
+    /// on a 4-byte boundary.
+    fn records(names: &[&str]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            let utf16: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let size = (12 + utf16.len()).next_multiple_of(4);
+            let next = if i + 1 == names.len() { 0 } else { size };
+            raw.extend((next as u32).to_le_bytes());
+            raw.extend(1u32.to_le_bytes());
+            raw.extend((utf16.len() as u32).to_le_bytes());
+            raw.extend(&utf16);
+            raw.resize(raw.len().next_multiple_of(4), 0);
+        }
+        raw
+    }
+
+    #[test]
+    fn change_records_read_back_as_names() {
+        let names = ["a.txt", "sub\\deeper\\naïve résumé.docx", "x"];
+        let found = changed_names(&records(&names));
+        assert_eq!(found, names.iter().map(PathBuf::from).collect::<Vec<_>>());
+        // A record cut short ends the list instead of reading past it.
+        let mut cut = records(&names);
+        cut.truncate(30);
+        assert_eq!(changed_names(&cut), vec![PathBuf::from("a.txt")]);
+        assert!(changed_names(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_watched_folder_reports_changes_inside_it_and_stays_movable() {
+        let dir = std::env::temp_dir().join(format!("quicksort-dirwatch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a").join("b")).unwrap();
+        let mut watch = DirWatch::new(&dir).expect("a folder can be watched");
+
+        std::fs::write(dir.join("a").join("b").join("new.txt"), "x").unwrap();
+        let mut seen = Vec::new();
+        while let Some(0) = wait_for_change(&[&watch], 1000) {
+            match watch.take() {
+                Some(Seen::Items(items)) => seen.extend(items),
+                other => panic!("unexpected {other:?}"),
+            }
+            if seen.contains(&PathBuf::from("a\\b\\new.txt")) {
+                break;
+            }
+        }
+        assert!(seen.contains(&PathBuf::from("a\\b\\new.txt")), "saw only {seen:?}");
+
+        // Only the watched folder is held open: what is inside it can still
+        // be renamed and deleted.
+        std::fs::rename(dir.join("a"), dir.join("c")).expect("a folder inside can be renamed");
+        std::fs::remove_dir_all(dir.join("c")).expect("a folder inside can be deleted");
+        drop(watch);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_mapped_file_reads_like_the_file() {
         let dir = std::env::temp_dir().join(format!("quicksort-map-{}", std::process::id()));
@@ -658,10 +835,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("quicksort-watch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let watch = ChangeWatch::new(&dir).expect("could not watch a temp folder");
+        let mut watch = DirWatch::new(&dir).expect("could not watch a temp folder");
         assert_eq!(wait_for_change(&[&watch], 50), None, "nothing has changed yet");
         std::fs::write(dir.join("new.txt"), "x").unwrap();
         assert_eq!(wait_for_change(&[&watch], 5000), Some(0));
+        assert!(matches!(watch.take(), Some(Seen::Items(items)) if items.contains(&PathBuf::from("new.txt"))));
         drop(watch);
         let _ = std::fs::remove_dir_all(&dir);
     }
