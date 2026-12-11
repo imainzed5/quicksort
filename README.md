@@ -4,6 +4,17 @@ A fast, lightweight file manager for Windows, written in Rust.
 
 QuickSort exists because Windows Explorer gets slow and stops responding. Its one hard rule: **the window never waits on the disk.** Every folder listing, search, copy, rename, thumbnail, clipboard and network lookup runs on a background thread, so the interface stays responsive even when a drive or a network share does not.
 
+![QuickSort showing a folder in the list view, with a Markdown file selected and the preview pane open](docs/screenshots/list.png)
+
+## Screenshots
+
+| | |
+| --- | --- |
+| ![The Home page: usual places, drives, recent files and recent folders](docs/screenshots/home.png) | ![A folder of pictures in the thumbnail view](docs/screenshots/thumbnails.png) |
+| **Home** — your usual places, each drive and how full it is, recently changed files and recent folders. | **Thumbnail view** — picture previews; each tab keeps its own list or thumbnail view. |
+| ![The dark theme with two panes, and a folder opened in place in the left one](docs/screenshots/dark-two-panes.png) | ![Quick Look showing a picture large over the list](docs/screenshots/quick-look.png) |
+| **Dark theme and two panes** — two folders side by side; folders open in place under the triangle. | **Quick Look** — press `Space` to see the selected item large. |
+
 ## Features
 
 **The window**
