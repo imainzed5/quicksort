@@ -293,7 +293,7 @@ pub fn page(painter: &egui::Painter, rect: egui::Rect, p: &Palette, lines: bool)
 }
 
 /// Load the fonts, read the accent colour and set up both themes. Called
-/// once, before the first frame. The fonts are read from the Windows font
+/// once, before the first frame. The fonts are mapped from the Windows font
 /// folder on the local disk; if one is missing, egui's own font stands in.
 pub fn install(ctx: &egui::Context) {
     if let Some(rgb) = crate::win::accent_color() {
@@ -324,9 +324,11 @@ pub fn install(ctx: &egui::Context) {
 fn fonts() -> FontDefinitions {
     let mut defs = FontDefinitions::default();
     let dir = std::env::var_os("WINDIR").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from).join("Fonts");
+    // Mapped, not read: a copy would be about 3 MB of the app's own memory,
+    // and egui makes a second copy of a font it owns.
     let mut load = |key: &str, files: &[&str]| -> bool {
-        let Some(bytes) = files.iter().find_map(|f| std::fs::read(dir.join(f)).ok()) else { return false };
-        defs.font_data.insert(key.to_owned(), Arc::new(FontData::from_owned(bytes)));
+        let Some(bytes) = files.iter().find_map(|f| crate::win::map_file(&dir.join(f))) else { return false };
+        defs.font_data.insert(key.to_owned(), Arc::new(FontData::from_static(bytes)));
         true
     };
     let regular = load("segoe", &["segoeui.ttf"]);

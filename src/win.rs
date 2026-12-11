@@ -58,6 +58,26 @@ unsafe extern "system" {
         fs_name: *mut u16,
         fs_name_len: u32,
     ) -> i32;
+    fn CreateFileW(
+        name: *const u16,
+        access: u32,
+        share: u32,
+        security: *mut c_void,
+        disposition: u32,
+        flags: u32,
+        template: HANDLE,
+    ) -> HANDLE;
+    fn GetFileSizeEx(file: HANDLE, size: *mut i64) -> i32;
+    fn CreateFileMappingW(
+        file: HANDLE,
+        security: *mut c_void,
+        protect: u32,
+        size_high: u32,
+        size_low: u32,
+        name: *const u16,
+    ) -> HANDLE;
+    fn MapViewOfFile(mapping: HANDLE, access: u32, offset_high: u32, offset_low: u32, bytes: usize) -> *mut c_void;
+    fn CloseHandle(handle: HANDLE) -> i32;
 }
 
 #[link(name = "advapi32")]
@@ -96,6 +116,41 @@ struct SHELLEXECUTEINFOW {
     dwHotKey: u32,
     hIconOrMonitor: HANDLE,
     hProcess: HANDLE,
+}
+
+/// A whole file mapped read-only into memory for the rest of the run. Its
+/// pages come from the file and are shared with every other program that
+/// maps it, so unlike a copy read into the heap they cost this app next to
+/// nothing (used for the system fonts, which Windows itself keeps mapped).
+/// `None` if the file can't be opened or is empty.
+pub fn map_file(path: &Path) -> Option<&'static [u8]> {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ_DELETE: u32 = 0x1 | 0x4;
+    const OPEN_EXISTING: u32 = 3;
+    const PAGE_READONLY: u32 = 0x02;
+    const FILE_MAP_READ: u32 = 0x04;
+    let invalid = -1isize as HANDLE;
+    let wide = wide(path);
+    // SAFETY: the name outlives the calls and every handle is closed once
+    // used. The view stays mapped (never unmapped) and read-only, so a
+    // 'static slice over it stays valid; the mapping it belongs to lives as
+    // long as the view does, so its handle can be closed straight away.
+    unsafe {
+        let file = CreateFileW(wide.as_ptr(), GENERIC_READ, FILE_SHARE_READ_DELETE, null_mut(), OPEN_EXISTING, 0, null_mut());
+        if file == invalid {
+            return None;
+        }
+        let mut size = 0i64;
+        let ok = GetFileSizeEx(file, &mut size) != 0 && size > 0 && usize::try_from(size).is_ok();
+        let mapping = if ok { CreateFileMappingW(file, null_mut(), PAGE_READONLY, 0, 0, null_mut()) } else { null_mut() };
+        CloseHandle(file);
+        if mapping.is_null() {
+            return None;
+        }
+        let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+        CloseHandle(mapping);
+        (!view.is_null()).then(|| std::slice::from_raw_parts(view as *const u8, size as usize))
+    }
 }
 
 /// NUL-terminated UTF-16, as Windows wants its strings.
@@ -554,6 +609,22 @@ mod tests {
 
     fn text(units: Vec<u16>) -> String {
         String::from_utf16_lossy(&units[..units.len() - 1])
+    }
+
+    #[test]
+    fn a_mapped_file_reads_like_the_file() {
+        let dir = std::env::temp_dir().join(format!("quicksort-map-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (full, empty) = (dir.join("full.bin"), dir.join("empty.bin"));
+        let bytes: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&full, &bytes).unwrap();
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(map_file(&full), Some(&bytes[..]));
+        assert_eq!(map_file(&empty), None);
+        assert_eq!(map_file(&dir.join("missing.bin")), None);
+        // The mapping does not stop the file from being deleted.
+        std::fs::remove_file(&full).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
