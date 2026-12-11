@@ -145,7 +145,7 @@ impl App {
                 let icon = Rect::from_center_size(pos2(x + 8.0, y), vec2(16.0, 16.0));
                 if e.is_dir {
                     let folder = Rect::from_center_size(icon.center(), vec2(16.0, 13.0));
-                    theme::tinted_folder(ui.painter(), folder, p.accent, None);
+                    theme::tinted_folder(ui.painter(), folder, p.accent_fill, p.dark, None);
                 } else {
                     match icons.get(&e.icon_key, &e.path, icons::ICON_PX, true) {
                         Some(texture) => {
@@ -344,7 +344,7 @@ impl App {
                 }
                 if e.is_dir {
                     let folder = Rect::from_center_size(picture_box.center(), vec2(64.0, 52.0));
-                    theme::tinted_folder(ui.painter(), folder, p.accent, None);
+                    theme::tinted_folder(ui.painter(), folder, p.accent_fill, p.dark, None);
                 } else {
                     match icons.get(&e.thumb_key, &e.path, icons::THUMB_PX, false) {
                         Some(picture) => {

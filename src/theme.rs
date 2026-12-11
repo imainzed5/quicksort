@@ -65,7 +65,7 @@ pub mod glyph {
     pub const PLAY: &str = "\u{E768}";
     pub const PERSON: &str = "\u{E77B}";
     pub const PREVIEW_PANE: &str = "\u{E8A0}";
-    pub const TWO_PANES: &str = "\u{E89F}";
+    pub const TWO_PANES: &str = "\u{F57C}";
     pub const SYNC: &str = "\u{E895}";
 }
 
@@ -238,6 +238,14 @@ pub fn text_left(painter: &egui::Painter, x: f32, y: f32, text: &str, font: Font
     rect
 }
 
+/// Paint `text` (cut short to `width`) centred on (`x`, `y`).
+pub fn text_center(painter: &egui::Painter, x: f32, y: f32, text: &str, font: FontId, color: Color32, width: f32) -> egui::Rect {
+    let galley = elided(painter, text, font, color, width);
+    let rect = egui::Rect::from_center_size(egui::pos2(x, y), galley.size());
+    painter.galley(rect.min, galley, color);
+    rect
+}
+
 /// Paint `text` (cut short to `width`) with its right edge at `x`, centred on `y`.
 pub fn text_right(painter: &egui::Painter, x: f32, y: f32, text: &str, font: FontId, color: Color32, width: f32) {
     let galley = elided(painter, text, font, color, width);
@@ -252,11 +260,14 @@ pub fn paint_icon(painter: &egui::Painter, center: egui::Pos2, glyph: &str, size
 
 /// A folder drawn in two tones of the accent, with an optional symbol on
 /// its front (the download arrow for Downloads and so on). Fits `rect`.
-pub fn tinted_folder(painter: &egui::Painter, rect: egui::Rect, accent: Color32, symbol: Option<&str>) {
+pub fn tinted_folder(painter: &egui::Painter, rect: egui::Rect, base: Color32, dark: bool, symbol: Option<&str>) {
     let (w, h) = (rect.width(), rect.height());
     let radius = (w * 0.09).round() as u8;
-    let back = mix(accent, Color32::WHITE, 0.4);
-    let front = mix(accent, Color32::WHITE, 0.58);
+    // `base` is the accent itself (not the lighter text tint of the dark
+    // theme); a dark window gets slightly deeper paper.
+    let (back, front) = if dark { (0.3, 0.45) } else { (0.4, 0.58) };
+    let back = mix(base, Color32::WHITE, back);
+    let front = mix(base, Color32::WHITE, front);
     // The tab sticking up at the back, then the back panel, then the front.
     let tab = egui::Rect::from_min_size(rect.min, egui::vec2(w * 0.42, h * 0.3));
     painter.rect_filled(tab, CornerRadius::same(radius), back);
@@ -265,7 +276,7 @@ pub fn tinted_folder(painter: &egui::Painter, rect: egui::Rect, accent: Color32,
     let front_rect = egui::Rect::from_min_max(egui::pos2(rect.min.x, rect.min.y + h * 0.27), rect.max);
     painter.rect_filled(front_rect, CornerRadius::same(radius), front);
     if let Some(symbol) = symbol {
-        let color = mix(accent, Color32::BLACK, 0.2);
+        let color = mix(base, Color32::BLACK, if dark { 0.35 } else { 0.2 });
         paint_icon(painter, front_rect.center(), symbol, (h * 0.36).round(), color);
     }
 }

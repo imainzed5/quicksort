@@ -29,6 +29,19 @@ pub fn format_time(time: Option<SystemTime>) -> String {
     }
 }
 
+/// A count with its thousands marked: 6348 becomes "6,348".
+pub fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// A date the way people say it: "Today, 10:22", "Yesterday, 16:41", or
 /// "8 Dec 2026, 20:03" for anything older.
 pub fn friendly_time(time: Option<SystemTime>) -> String {
@@ -222,5 +235,13 @@ mod tests {
         assert_eq!(type_label(false, "xyz"), "XYZ file");
         assert_eq!(type_label(false, ""), "File");
         assert_eq!(type_label(true, ""), "Folder");
+    }
+
+    #[test]
+    fn counts_get_thousands_separators() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(6348), "6,348");
+        assert_eq!(grouped(1_234_567), "1,234,567");
     }
 }

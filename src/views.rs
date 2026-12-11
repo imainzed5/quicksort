@@ -1,6 +1,6 @@
 // What is on screen all the time: the sidebar, the toolbar (which is also
 // the window's title bar), the tab strip, the path bar and the status line,
-// plus the folder views, the Home page and the preview pane. Nothing here
+// plus the pane around the folder views and the preview pane. Nothing here
 // changes anything on disk; clicks become `Action`s.
 
 use std::{
@@ -57,7 +57,7 @@ fn folder_name(path: &Path) -> String {
 }
 
 /// The sidebar symbol for one of the usual places, by its name.
-fn place_glyph(index: usize, name: &str) -> &'static str {
+pub(crate) fn place_glyph(index: usize, name: &str) -> &'static str {
     match name {
         _ if index == 0 => glyph::PERSON,
         "Desktop" => glyph::DESKTOP,
@@ -853,8 +853,8 @@ impl App {
             }
             let y = bar.center().y;
             let folder = Rect::from_center_size(pos2(bar.min.x + 20.0, y), vec2(16.0, 13.0));
-            let tint = if focused { p.accent } else { p.muted };
-            theme::tinted_folder(ui.painter(), folder, tint, None);
+            let tint = if focused { p.accent_fill } else { p.muted };
+            theme::tinted_folder(ui.painter(), folder, tint, p.dark, None);
             let name = if self.tab.at_home { "Home".to_owned() } else { folder_name(&self.tab.cwd) };
             let font = if focused { theme::semibold(13.0) } else { theme::body(13.0) };
             let color = if focused { p.fg } else { p.muted };
@@ -882,28 +882,30 @@ impl App {
 
     // ---- preview pane ----------------------------------------------------
 
-    /// A closer look at the one selected item: its picture or the start of
-    /// its text, and its details. For a folder, what is inside adds up to.
-    pub(crate) fn preview_pane(&mut self, ui: &mut egui::Ui) {
+    /// A closer look at the one selected item, as in Finder: its picture,
+    /// name and kind, an Information list, buttons for the common things to
+    /// do with it and, for text, the start of what it says.
+    pub(crate) fn preview_pane(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let p = Palette::of(ui);
         let Some(e) = self.single_selection() else {
-            ui.add_space(12.0);
             let picked = self.tab.selected.len();
-            if picked > 1 {
+            let (title, detail) = if picked > 1 {
                 let bytes: u64 =
                     self.tab.selected.iter().filter_map(|&i| self.tab.entries.get(i)).map(|e| e.size).sum();
-                ui.strong(format!("{picked} items selected"));
-                if bytes > 0 {
-                    ui.weak(util::human_size(bytes));
-                }
+                let size = if bytes > 0 { util::human_size(bytes) } else { String::new() };
+                (format!("{} items", util::grouped(picked as u64)), size)
             } else {
-                ui.weak("Select a file or folder to see it here.");
-                ui.weak("Ctrl+P hides this pane.");
-            }
+                ("No selection".to_owned(), "Ctrl+P hides this pane".to_owned())
+            };
+            let middle = ui.max_rect().center();
+            let room = ui.max_rect().width();
+            theme::text_center(ui.painter(), middle.x, middle.y - 10.0, &title, theme::semibold(14.0), p.muted, room);
+            theme::text_center(ui.painter(), middle.x, middle.y + 10.0, &detail, theme::body(12.0), p.muted, room);
             return;
         };
-        let (path, name, is_dir) = (e.path.clone(), e.name.clone(), e.is_dir);
-        let (kind, modified, size, picture_key) =
-            (e.type_text.clone(), e.modified_text.clone(), e.size, format!("preview|{}", e.thumb_key));
+        let (path, name, is_dir, kind) = (e.path.clone(), e.name.clone(), e.is_dir, e.type_text.clone());
+        let (modified, size, ext) = (e.modified_text.clone(), e.size, e.ext.clone());
+        let picture_key = format!("preview|{}", e.thumb_key);
 
         // Ask a worker for the slow parts, once per item.
         if self.preview_asked.as_ref() != Some(&path) {
@@ -916,54 +918,163 @@ impl App {
                 fsops::spawn_preview_text(path.clone(), self.tx.clone(), ctx);
             }
         }
+        let tree = self.tree_info.as_ref().filter(|(of, _, _)| *of == path).map(|(_, bytes, files)| (*bytes, *files));
+        let text = self.preview_text.as_ref().filter(|(of, _)| *of == path).and_then(|(_, text)| text.clone());
 
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.add_space(8.0);
-            let text = self.preview_text.as_ref().filter(|(of, _)| *of == path).and_then(|(_, text)| text.as_deref());
-            if text.is_none() {
-                let side = ui.available_width().min(360.0);
-                ui.vertical_centered(|ui| match self.icons.get(&picture_key, &path, icons::PREVIEW_PX, false) {
-                    Some(picture) => {
-                        let size = picture.size_vec2();
-                        let fit = size * (side / size.x.max(size.y)).min(1.0);
-                        ui.add(egui::Image::new(egui::load::SizedTexture::new(picture.id(), fit)));
-                    }
-                    None => {
-                        ui.label(egui::RichText::new(if is_dir { "📁" } else { "📄" }).size(64.0));
-                    }
-                });
-                ui.add_space(6.0);
-            }
-            ui.add(egui::Label::new(egui::RichText::new(&name).strong()).wrap());
-            ui.weak(kind);
-            ui.add_space(6.0);
-            let detail = |ui: &mut egui::Ui, label: &str, value: String| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.weak(label);
-                    ui.label(value);
-                });
-            };
-            if !modified.is_empty() {
-                detail(ui, "Modified", modified);
-            }
-            if is_dir {
-                match self.tree_info.as_ref().filter(|(of, _, _)| *of == path) {
-                    Some((_, bytes, files)) => {
-                        detail(ui, "Contains", format!("{files} file(s)"));
-                        detail(ui, "Size", util::human_size(*bytes));
-                    }
-                    None => detail(ui, "Size", "adding up…".to_owned()),
+        egui::ScrollArea::vertical().id_salt("preview").auto_shrink(false).show(ui, |ui| {
+            let width = ui.available_width();
+            let cx = ui.max_rect().center().x;
+            ui.add_space(10.0);
+
+            // The picture: a thumbnail where Windows can make one, else a
+            // folder in the accent or a sheet of paper.
+            let side = width.min(220.0);
+            let picture = if is_dir { None } else { self.icons.get(&picture_key, &path, icons::PREVIEW_PX, false) };
+            match picture {
+                Some(picture) => {
+                    let size = picture.size_vec2();
+                    let fit = size * (side / size.x).min(180.0 / size.y).min(1.0);
+                    let (rect, _) = ui.allocate_exact_size(vec2(width, fit.y), Sense::hover());
+                    // No shadow: for many files this is an icon with see-through edges.
+                    let at = Rect::from_center_size(rect.center(), fit);
+                    egui::Image::new(egui::load::SizedTexture::new(picture.id(), fit)).paint_at(ui, at);
                 }
-            } else {
-                detail(ui, "Size", util::human_size(size));
+                None => {
+                    let (rect, _) = ui.allocate_exact_size(vec2(width, 144.0), Sense::hover());
+                    if is_dir {
+                        let folder = Rect::from_center_size(rect.center(), vec2(112.0, 91.0));
+                        theme::tinted_folder(ui.painter(), folder, p.accent_fill, p.dark, None);
+                    } else {
+                        theme::page(ui.painter(), Rect::from_center_size(rect.center(), vec2(112.0, 144.0)), &p, true);
+                    }
+                }
             }
-            detail(ui, "Path", path.display().to_string());
 
-            if let Some(text) = text {
-                ui.separator();
-                let shown = egui::RichText::new(text).monospace().size(11.5);
-                ui.add(egui::Label::new(shown).wrap());
+            // Name (up to three lines) and "Kind · size".
+            ui.add_space(12.0);
+            let mut job = egui::text::LayoutJob::simple(name.clone(), theme::semibold(14.0), p.fg, width - 8.0);
+            job.wrap.max_rows = 3;
+            job.wrap.break_anywhere = true;
+            job.wrap.overflow_character = Some('…');
+            job.halign = egui::Align::Center;
+            let galley = ui.painter().layout_job(job);
+            let (rect, _) = ui.allocate_exact_size(vec2(width, galley.rect.height()), Sense::hover());
+            ui.painter().galley(pos2(cx - galley.rect.center().x, rect.min.y - galley.rect.min.y), galley, p.fg);
+            let amount = match (is_dir, tree) {
+                (false, _) => util::human_size(size),
+                (true, Some((bytes, _))) => util::human_size(bytes),
+                (true, None) => String::new(),
+            };
+            let line = if amount.is_empty() { kind.clone() } else { format!("{kind} · {amount}") };
+            let (rect, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
+            theme::text_center(ui.painter(), cx, rect.center().y, &line, theme::body(12.0), p.muted, width);
+
+            // Information.
+            ui.add_space(14.0);
+            let (rect, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
+            theme::text_left(ui.painter(), rect.min.x, rect.center().y, "Information", theme::semibold(12.0), p.fg, width);
+            let mut rows: Vec<(&str, String)> = Vec::new();
+            if !modified.is_empty() {
+                rows.push(("Modified", modified.clone()));
             }
+            match (is_dir, tree) {
+                (false, _) => rows.push(("Size", format!("{} bytes", util::grouped(size)))),
+                (true, Some((bytes, files))) => {
+                    rows.push(("Size", format!("{} bytes", util::grouped(bytes))));
+                    rows.push(("Contains", format!("{} file{}", util::grouped(files), if files == 1 { "" } else { "s" })));
+                }
+                (true, None) => rows.push(("Size", "Adding up…".to_owned())),
+            }
+            for (label, value) in &rows {
+                let (row, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
+                let y = row.center().y;
+                let label = theme::text_left(ui.painter(), row.min.x, y, label, theme::body(12.0), p.muted, 80.0);
+                theme::text_right(ui.painter(), row.max.x, y, value, theme::body(12.0), p.fg, row.max.x - label.max.x - 10.0);
+                ui.painter().hline(row.x_range(), row.max.y - 0.5, egui::Stroke::new(1.0, p.line));
+            }
+            // Where: the folder it is in, which can be opened from here.
+            if let Some(parent) = path.parent() {
+                let (row, resp) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
+                let y = row.center().y;
+                theme::text_left(ui.painter(), row.min.x, y, "Where", theme::body(12.0), p.muted, 80.0);
+                let place = folder_name(parent);
+                let label = theme::elided(ui.painter(), &place, theme::body(12.0), p.fg, width - 110.0);
+                let text_x = row.max.x - label.size().x;
+                let color = if resp.hovered() { p.accent } else { p.fg };
+                ui.painter().galley(pos2(text_x, y - label.size().y / 2.0), label, color);
+                let folder = Rect::from_center_size(pos2(text_x - 12.0, y), vec2(14.0, 11.0));
+                theme::tinted_folder(ui.painter(), folder, p.accent_fill, p.dark, None);
+                if resp.clicked() {
+                    actions.push(Action::Go(parent.to_path_buf()));
+                }
+                resp.on_hover_text(parent.display().to_string());
+            }
+
+            // Quick actions: round buttons with their name underneath.
+            ui.add_space(16.0);
+            let (band, _) = ui.allocate_exact_size(vec2(width, 52.0), Sense::hover());
+            let quick: [(&str, &str); 4] =
+                [(glyph::OPEN, "Open"), (glyph::COPY, "Copy path"), (glyph::ZIP, "Zip"), (glyph::MORE, "More")];
+            // Spread out like Finder's: first and last at the edges, the
+            // same space between each, every button as wide as its label.
+            let widths: Vec<f32> = quick
+                .iter()
+                .map(|(_, label)| theme::elided(ui.painter(), label, theme::body(11.0), p.fg, width).size().x.max(32.0))
+                .collect();
+            let gap = ((band.width() - widths.iter().sum::<f32>()) / (quick.len() - 1) as f32).max(0.0);
+            let mut x = band.min.x;
+            for (n, (symbol, label)) in quick.iter().enumerate() {
+                let slot = widths[n];
+                let cell = Rect::from_min_size(pos2(x, band.min.y), vec2(slot, band.height()));
+                x += slot + gap;
+                let resp = ui.interact(cell, ui.id().with(("quick", n)), Sense::click());
+                let circle = pos2(cell.center().x, cell.min.y + 16.0);
+                let fill = if resp.hovered() { p.sidesel } else { p.card };
+                ui.painter().circle_filled(circle, 16.0, fill);
+                theme::paint_icon(ui.painter(), circle, symbol, 15.0, p.fg);
+                theme::text_center(ui.painter(), cell.center().x, cell.min.y + 43.0, label, theme::body(11.0), p.fg, slot + 1.0);
+                match n {
+                    0 if resp.clicked() => actions.push(Action::OpenSelected),
+                    1 if resp.clicked() => actions.push(Action::CopyPath),
+                    2 if resp.clicked() => actions.push(Action::Compress),
+                    3 => {
+                        egui::Popup::menu(&resp).show(|ui| {
+                            let mut pick = |ui: &mut egui::Ui, label: &str, action: Action| {
+                                if ui.button(label).clicked() {
+                                    actions.push(action);
+                                    ui.close();
+                                }
+                            };
+                            if !is_dir {
+                                pick(ui, "Open with…", Action::OpenWith);
+                            }
+                            if !is_dir && ext == "zip" {
+                                pick(ui, "Extract here", Action::Extract);
+                            }
+                            pick(ui, "Rename  (F2)", Action::StartRename);
+                            pick(ui, "Show in Windows Explorer", Action::Reveal);
+                            pick(ui, "Properties  (Alt+Enter)", Action::Properties(false));
+                            ui.separator();
+                            pick(ui, "More options… (Windows menu)", Action::ShellMenu(false));
+                        });
+                    }
+                    _ => {}
+                }
+            }
+
+            // The start of a text file.
+            if let Some(text) = text {
+                ui.add_space(16.0);
+                let (rect, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
+                theme::text_left(ui.painter(), rect.min.x, rect.center().y, "Preview", theme::semibold(12.0), p.fg, width);
+                ui.add_space(4.0);
+                egui::Frame::new().fill(p.card).corner_radius(8.0).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let shown = egui::RichText::new(text).monospace().size(11.0).color(p.fg);
+                    ui.add(egui::Label::new(shown).wrap());
+                });
+            }
+            ui.add_space(10.0);
         });
     }
 
@@ -1028,108 +1139,6 @@ impl App {
                 theme::text_right(ui.painter(), bar.max.x - 12.0, y, &self.status, font, p.muted, room);
             }
         }
-    }
-
-    // ---- Home page -------------------------------------------------------
-
-    fn dashboard(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Home").size(26.0).strong());
-                ui.add_space(8.0);
-                ui.weak(chrono::Local::now().format("%A, %B %-d").to_string());
-            });
-
-            section_title(ui, "DRIVES");
-            if self.drives.is_empty() {
-                ui.weak("Looking for drives…");
-            }
-            card_rows(ui, self.drives.len(), 230.0, |ui, i| {
-                let drive = &self.drives[i];
-                let clicked = card(ui, ("drive", &drive.path), 230.0, |ui| {
-                    plain(ui, egui::RichText::new(format!("🖴  {}", drive.path.display())).size(15.0).strong());
-                    ui.add_space(4.0);
-                    if drive.total > 0 {
-                        let used = drive.total.saturating_sub(drive.free) as f32 / drive.total as f32;
-                        // Warn with colour as a drive fills up.
-                        let fill = if used > 0.9 {
-                            egui::Color32::from_rgb(214, 69, 65)
-                        } else if used > 0.75 {
-                            egui::Color32::from_rgb(222, 160, 50)
-                        } else {
-                            egui::Color32::from_rgb(64, 140, 230)
-                        };
-                        ui.add(egui::ProgressBar::new(used).desired_height(8.0).fill(fill));
-                        ui.add_space(2.0);
-                        plain(
-                            ui,
-                            egui::RichText::new(format!(
-                                "{} free of {}  ·  {:.0}% used",
-                                util::human_size(drive.free),
-                                util::human_size(drive.total),
-                                used * 100.0
-                            ))
-                            .weak(),
-                        );
-                    } else {
-                        plain(ui, egui::RichText::new("Size unknown").weak());
-                    }
-                });
-                if clicked {
-                    actions.push(Action::Go(drive.path.clone()));
-                }
-            });
-
-            section_title(ui, "QUICK ACCESS");
-            card_rows(ui, self.places.len(), 130.0, |ui, i| {
-                let (name, path) = &self.places[i];
-                let clicked = card(ui, ("place", path), 130.0, |ui| {
-                    plain(ui, egui::RichText::new(format!("📁  {name}")).strong());
-                    let detail = match self.place_counts.get(i) {
-                        Some(Some(1)) => "1 item".to_owned(),
-                        Some(Some(n)) => format!("{n} items"),
-                        Some(None) => "unavailable".to_owned(),
-                        None => "…".to_owned(),
-                    };
-                    plain(ui, egui::RichText::new(detail).weak());
-                });
-                if clicked {
-                    actions.push(Action::Go(path.clone()));
-                }
-            });
-
-            ui.add_space(6.0);
-            ui.columns(2, |cols| {
-                let ui = &mut cols[0];
-                section_title(ui, "RECENT FOLDERS");
-                if self.recent_dirs.is_empty() {
-                    ui.weak("Folders you open will show up here.");
-                }
-                for dir in &self.recent_dirs {
-                    let name = dir
-                        .file_name()
-                        .map_or_else(|| dir.display().to_string(), |n| n.to_string_lossy().into_owned());
-                    let parent = dir.parent().map(|p| p.display().to_string()).unwrap_or_default();
-                    if list_row(ui, "📁", &name, &parent, &dir.display().to_string()) {
-                        actions.push(Action::Go(dir.clone()));
-                    }
-                }
-
-                let ui = &mut cols[1];
-                section_title(ui, "RECENTLY CHANGED FILES");
-                if self.recent_files.is_empty() {
-                    ui.weak("Nothing recent in Desktop, Documents or Downloads.");
-                }
-                for file in &self.recent_files {
-                    let detail = format!("{}  ·  {}", util::time_ago(file.modified), util::human_size(file.size));
-                    if list_row(ui, "📄", &file.name, &detail, &file.path.display().to_string()) {
-                        actions.push(Action::Go(file.path.clone()));
-                    }
-                }
-            });
-            ui.add_space(16.0);
-        });
     }
 }
 
@@ -1286,72 +1295,6 @@ pub(crate) fn background_interactions(bg: &egui::Response, menu: &MenuInfo, acti
         ui.separator();
         pick(ui, "More options… (Windows menu)", Action::ShellMenu(true));
     });
-}
-
-// ---- dashboard building blocks ------------------------------------------
-
-/// Text that doesn't swallow clicks, so the card or row under it gets them.
-fn plain(ui: &mut egui::Ui, text: egui::RichText) {
-    ui.add(egui::Label::new(text).selectable(false).truncate());
-}
-
-fn section_title(ui: &mut egui::Ui, title: &str) {
-    ui.add_space(18.0);
-    ui.label(egui::RichText::new(title).small().weak());
-    ui.add_space(4.0);
-}
-
-/// A clickable panel of fixed width. Returns true when clicked.
-fn card(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, width: f32, add: impl FnOnce(&mut egui::Ui)) -> bool {
-    let frame = egui::Frame::new()
-        .fill(ui.visuals().faint_bg_color)
-        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-        .corner_radius(8.0)
-        .inner_margin(egui::Margin::same(12));
-    let rect = frame
-        .show(ui, |ui| {
-            ui.set_width(width);
-            ui.vertical(add);
-        })
-        .response
-        .rect;
-    let resp = ui.interact(rect, ui.id().with(id), egui::Sense::click());
-    if resp.hovered() {
-        let stroke = egui::Stroke::new(1.5, ui.visuals().selection.bg_fill);
-        ui.painter().rect_stroke(rect, 8.0, stroke, egui::StrokeKind::Inside);
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp.clicked()
-}
-
-/// Lay out `count` cards of the given inner width in as many rows as needed
-/// for the space available, so they wrap instead of running off the edge.
-fn card_rows(ui: &mut egui::Ui, count: usize, card_width: f32, mut add: impl FnMut(&mut egui::Ui, usize)) {
-    const GAP: f32 = 10.0;
-    let outer = card_width + 26.0; // inner margin and border on both sides
-    let per_row = (((ui.available_width() + GAP) / (outer + GAP)).floor() as usize).max(1);
-    let mut i = 0;
-    while i < count {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = GAP;
-            for j in i..(i + per_row).min(count) {
-                add(ui, j);
-            }
-        });
-        ui.add_space(GAP - ui.spacing().item_spacing.y);
-        i += per_row;
-    }
-}
-
-/// One line in a dashboard list: a clickable name plus a quiet detail.
-fn list_row(ui: &mut egui::Ui, icon: &str, title: &str, detail: &str, hover: &str) -> bool {
-    let title = &util::shorten(title, 38);
-    ui.horizontal(|ui| {
-        let clicked = ui.selectable_label(false, format!("{icon}  {title}")).on_hover_text(hover).clicked();
-        plain(ui, egui::RichText::new(detail).small().weak());
-        clicked
-    })
-    .inner
 }
 
 // ---- sidebar building blocks ---------------------------------------------

@@ -15,6 +15,7 @@ mod actions;
 mod archive;
 mod dialogs;
 mod frame;
+mod home;
 mod fsops;
 mod icons;
 mod input;
@@ -1605,7 +1606,7 @@ impl eframe::App for App {
                 .frame(egui::Frame::new().fill(p.surf).inner_margin(egui::Margin::same(14)))
                 .default_size(260.0)
                 .min_size(200.0)
-                .show(ui, |ui| self.in_pane(focus, |app| app.preview_pane(ui)));
+                .show(ui, |ui| self.in_pane(focus, |app| app.preview_pane(ui, &mut actions[focus as usize])));
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.surf)).show(ui, |ui| {
             if self.pane2.is_none() {
