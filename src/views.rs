@@ -1074,6 +1074,7 @@ impl App {
                             if !is_dir && ext == "zip" {
                                 pick(ui, "Extract here", Action::Extract);
                             }
+                            pick(ui, "Quick Look  (Space)", Action::QuickLook);
                             pick(ui, "Rename  (F2)", Action::StartRename);
                             pick(ui, "Show in Windows Explorer", Action::Reveal);
                             pick(ui, "Properties  (Alt+Enter)", Action::Properties(false));
@@ -1250,6 +1251,7 @@ pub(crate) fn entry_interactions(
             }
         };
         pick(ui, "Open  (Enter)", Action::OpenSelected);
+        pick(ui, "Quick Look  (Space)", Action::QuickLook);
         if e.is_dir {
             pick(ui, "Open in new tab", Action::OpenInNewTabs);
             pick(ui, "Open terminal here", Action::Terminal);

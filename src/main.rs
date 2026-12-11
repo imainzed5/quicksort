@@ -21,6 +21,7 @@ mod icons;
 mod input;
 mod list;
 mod pages;
+mod quicklook;
 mod settings;
 mod shell;
 mod theme;
@@ -490,6 +491,8 @@ struct App {
     preview_asked: Option<PathBuf>,
     /// Size and file count of the folder in the preview pane.
     tree_info: Option<(PathBuf, u64, u64)>,
+    /// The Quick Look panel is open (Space).
+    quick_look: bool,
     tree_request: Arc<AtomicU64>,
     /// Folder sizes worked out so far, and when, so a refresh doesn't start
     /// counting from nothing.
@@ -656,6 +659,7 @@ impl App {
             preview_text: None,
             preview_asked: None,
             tree_info: None,
+            quick_look: false,
             tree_request: Arc::new(AtomicU64::new(0)),
             size_cache: HashMap::new(),
             place_counts: Vec::new(),
@@ -1747,6 +1751,7 @@ impl eframe::App for App {
             }
             ui.painter().vline(middle, full.y_range(), ui.visuals().widgets.noninteractive.bg_stroke);
         });
+        self.in_pane(focus, |app| app.quick_look(&ctx, &mut actions[focused]));
         self.bin_confirm_dialog(&ctx, &mut actions[focused]);
         self.drop_highlight(&ctx);
 

@@ -123,6 +123,16 @@ impl App {
         if paste_pressed {
             actions.push(Action::Paste);
         }
+        // Quick Look: Space opens and closes it (unless it is part of a name
+        // being typed to jump to), Esc closes it.
+        let typing_name = !self.typeahead.0.trim().is_empty() && self.typeahead.1.elapsed() < TYPEAHEAD_PAUSE;
+        let quick_look_key = !typing_name && ctx.input(|i| i.key_pressed(Key::Space) && !i.modifiers.any());
+        if quick_look_key {
+            actions.push(Action::QuickLook);
+        }
+        if self.quick_look && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+            self.quick_look = false;
+        }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.tab.search.is_some() {
                 actions.push(Action::EndSearch);
@@ -136,6 +146,7 @@ impl App {
                 match ev {
                     egui::Event::Copy => actions.push(Action::Copy),
                     egui::Event::Cut => actions.push(Action::Cut),
+                    egui::Event::Text(text) if quick_look_key && text == " " => {}
                     egui::Event::Text(text) if !i.modifiers.command && !i.modifiers.alt => typed.push_str(text),
                     _ => {}
                 }

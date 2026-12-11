@@ -73,6 +73,8 @@ pub(crate) enum Action {
     ShellMenu(bool),
     OpenWith,
     ClearSelection,
+    /// Open or close Quick Look on the selected item.
+    QuickLook,
     /// Start dragging the selection out of the window.
     DragOut,
     OpenTrash,
@@ -270,6 +272,7 @@ impl App {
                 }
             }
             Action::SelectAll => self.tab.selected = self.tab.view.iter().copied().collect(),
+            Action::QuickLook => self.quick_look = !self.quick_look && self.quick_look_item().is_some(),
             Action::ClearSelection => {
                 self.tab.selected.clear();
                 self.tab.cursor = None;

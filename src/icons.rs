@@ -138,6 +138,11 @@ impl IconCache {
         None
     }
 
+    /// Whether the picture for `key` has been asked for and is still on its way.
+    pub fn is_pending(&self, key: &str) -> bool {
+        matches!(self.slots.get(key), Some(Slot::Pending { .. }))
+    }
+
     /// A worker finished a picture. It becomes a texture on a later frame.
     pub fn arrived(&mut self, key: String, pixels: Option<Pixels>) {
         self.arrived.push_back((key, pixels));
