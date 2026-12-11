@@ -14,6 +14,7 @@
 mod actions;
 mod archive;
 mod dialogs;
+mod frame;
 mod fsops;
 mod icons;
 mod input;
@@ -290,20 +291,30 @@ impl Tab {
 
     fn title(&self) -> String {
         if self.at_home {
-            return "🏠  Home".to_owned();
+            return "Home".to_owned();
         }
         // A drive root has no file name; show "C:\" itself.
         let name = self
             .cwd
             .file_name()
             .map_or_else(|| self.cwd.display().to_string(), |n| n.to_string_lossy().into_owned());
-        format!("📁  {}", util::shorten(&name, 24))
+        util::shorten(&name, 40)
     }
 
     /// Stop whatever listing is still running for this tab.
     fn stop_listing(&self) {
         self.live.store(u64::MAX, Ordering::Relaxed);
     }
+}
+
+/// Parts of the window that act as its title bar this frame, collected while
+/// drawing and handed to `frame` afterwards.
+#[derive(Default)]
+struct Caption {
+    drag: Vec<egui::Rect>,
+    /// Buttons and fields inside `drag` that must stay clickable.
+    holes: Vec<egui::Rect>,
+    max_button: Option<egui::Rect>,
 }
 
 /// While a big folder is still streaming in, its rows are sorted at most
@@ -365,6 +376,15 @@ struct App {
 
     /// Our window, as Windows knows it (0 until the first frame).
     hwnd: isize,
+    /// Use the standard Windows title bar instead of our own.
+    native_frame: bool,
+    caption: Caption,
+    /// Whether the window border was last made dark (None = not yet set).
+    frame_dark: Option<bool>,
+    /// The list of transfers under the progress ring is open, and where the
+    /// ring was drawn this frame.
+    jobs_open: bool,
+    jobs_anchor: Option<egui::Rect>,
     icons: icons::IconCache,
     /// Folders on screen this frame that a drag can be dropped on.
     drop_zones: Vec<(egui::Rect, PathBuf)>,
@@ -504,6 +524,11 @@ impl App {
             paste_key_was_down: false,
             clipboard: (0, false),
             hwnd: 0,
+            native_frame: saved.native_frame,
+            caption: Caption::default(),
+            frame_dark: None,
+            jobs_open: false,
+            jobs_anchor: None,
             icons: icons::IconCache::new(tx.clone(), ctx.clone()),
             drop_zones: Vec::new(),
             own_drag: None,
@@ -570,6 +595,7 @@ impl App {
             active_tab: self.active,
             second_pane: self.pane2.as_ref().map(Tab::location),
             pinned: self.pinned.clone(),
+            native_frame: self.native_frame,
         }
     }
 
@@ -589,8 +615,12 @@ impl App {
             && rect.width() > 100.0
         {
             // Remembered at 100% zoom, which is how the size is given back
-            // to Windows on the next launch.
-            self.window_size = [rect.width() * self.zoom, rect.height() * self.zoom];
+            // to Windows on the next launch. Without the caption the window
+            // is taller inside than Windows was asked for; that part is
+            // left out, or the window would grow at every launch.
+            let scale = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0);
+            let caption = frame::removed_top_pixels() as f32 / scale;
+            self.window_size = [rect.width() * self.zoom, rect.height() * self.zoom - caption];
         }
         if closing {
             self.snapshot().save_now();
@@ -921,6 +951,7 @@ impl App {
     /// Put a job in the queue and show it as a progress bar.
     fn start_job(&mut self, label: String, items: usize, work: Work, ctx: &egui::Context) {
         self.next_job_id += 1;
+        self.jobs_open = true;
         let progress = Arc::new(Progress::default());
         self.jobs.push(Job {
             id: self.next_job_id,
@@ -1356,9 +1387,18 @@ impl eframe::App for App {
                 && let RawWindowHandle::Win32(window) = handle.as_raw()
             {
                 self.hwnd = window.hwnd.get();
+                if !self.native_frame {
+                    frame::install(self.hwnd, &ctx);
+                }
             }
         }
+        let dark = ctx.global_style().visuals.dark_mode;
+        if self.frame_dark != Some(dark) && self.hwnd != 0 {
+            frame::set_dark(self.hwnd, dark);
+            self.frame_dark = Some(dark);
+        }
         self.drop_zones.clear();
+        self.caption = Caption::default();
         // Results first, so a picture that has just arrived is uploaded and
         // drawn in this same frame rather than waiting for the next one.
         self.poll(&ctx);
@@ -1374,22 +1414,36 @@ impl eframe::App for App {
 
         self.in_pane(focus, |app| app.keyboard(&ctx, &mut actions[focused]));
 
-        egui::Panel::top("tabs").show(ui, |ui| {
-            ui.add_space(4.0);
-            self.tab_bar(ui, &mut actions[0]);
-            ui.add_space(2.0);
-        });
-        egui::Panel::top("toolbar").show(ui, |ui| {
-            ui.add_space(4.0);
-            self.in_pane(focus, |app| app.toolbar(ui, &mut actions[focused]));
-            ui.add_space(4.0);
-        });
-        egui::Panel::bottom("status").show(ui, |ui| self.in_pane(focus, |app| app.status_bar(ui)));
+        let p = theme::Palette::for_mode(dark);
+        // The sidebar first, so that it runs the full height of the window.
+        egui::Panel::left("sidebar")
+            .frame(egui::Frame::new().fill(p.side))
+            .default_size(220.0)
+            .size_range(170.0..=340.0)
+            .show(ui, |ui| self.in_pane(focus, |app| app.sidebar(ui, &mut actions[focused])));
+        egui::Panel::top("toolbar")
+            .frame(egui::Frame::new().fill(p.bar))
+            .exact_size(views::TOOLBAR_H)
+            .show_separator_line(false)
+            .show(ui, |ui| self.in_pane(focus, |app| app.toolbar(ui, &mut actions[focused])));
+        egui::Panel::top("tabs")
+            .frame(egui::Frame::new().fill(p.tabin))
+            .exact_size(views::TABS_H)
+            .show(ui, |ui| self.tab_bar(ui, &mut actions[0]));
+        egui::Panel::bottom("status")
+            .frame(egui::Frame::new().fill(p.bar))
+            .exact_size(views::STATUS_H)
+            .show_separator_line(false)
+            .show(ui, |ui| self.in_pane(focus, |app| app.status_bar(ui)));
+        egui::Panel::bottom("path_bar")
+            .frame(egui::Frame::new().fill(p.bar))
+            .exact_size(views::PATH_BAR_H)
+            .show(ui, |ui| self.in_pane(focus, |app| app.path_bar(ui, &mut actions[focused])));
         if !self.jobs.is_empty() {
-            egui::Panel::bottom("jobs").show(ui, |ui| self.jobs_panel(ui));
-            // Keep the bars moving while nothing else is causing redraws.
-            ctx.request_repaint_after(Duration::from_millis(100));
+            // Keep the ring moving while nothing else is causing redraws.
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
+        self.jobs_popover(&ctx);
         self.conflict_dialog(&ctx, &mut actions[focused]);
         self.confirm_delete_dialog(&ctx, &mut actions[focused]);
         self.batch_rename_window(&ctx, &mut actions[focused]);
@@ -1404,16 +1458,14 @@ impl eframe::App for App {
                 self.pane2.is_some() && self.cursor_pos(&ctx).is_some_and(|at| self.pane_rects[1].contains(at));
             actions[on_right as usize].push(Action::DropIn(dropped));
         }
-        egui::Panel::left("sidebar")
-            .default_size(170.0)
-            .show(ui, |ui| self.in_pane(focus, |app| app.sidebar(ui, &mut actions[focused])));
         if self.preview {
             egui::Panel::right("preview")
+                .frame(egui::Frame::new().fill(p.surf).inner_margin(egui::Margin::same(14)))
                 .default_size(260.0)
-                .min_size(180.0)
+                .min_size(200.0)
                 .show(ui, |ui| self.in_pane(focus, |app| app.preview_pane(ui)));
         }
-        egui::CentralPanel::default().show(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.surf)).show(ui, |ui| {
             if self.pane2.is_none() {
                 self.pane_rects = [ui.max_rect(), egui::Rect::NOTHING];
                 self.pane_ui(ui, &mut actions[0], false);
@@ -1454,6 +1506,10 @@ impl eframe::App for App {
                     self.in_pane(side == 1, |app| app.apply(action, &ctx));
                 }
             }
+        }
+        if frame::active() {
+            let caption = &self.caption;
+            frame::set_regions(&caption.drag, &caption.holes, caption.max_button, ctx.pixels_per_point());
         }
         self.keep_settings(&ctx);
     }

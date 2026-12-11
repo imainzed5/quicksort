@@ -10,67 +10,50 @@ use std::{
 
 use eframe::egui;
 
-use crate::{App, actions::Action, fsops, transfer::OnConflict, util};
+use crate::{
+    App, Job,
+    actions::Action,
+    fsops,
+    theme::{self, Palette, glyph},
+    transfer::OnConflict,
+    util,
+};
 
 impl App {
-    /// One line per job: what it is, how far along, how fast, and buttons to
-    /// pause or cancel it. Jobs run one at a time; the rest wait their turn.
-    pub(crate) fn jobs_panel(&mut self, ui: &mut egui::Ui) {
-        for job in &mut self.jobs {
-            let p = &job.progress;
-            let (done, total) = (p.done_bytes.load(Relaxed), p.total_bytes.load(Relaxed));
-            let (started, paused) = (p.started.load(Relaxed), p.paused.load(Relaxed));
-
-            // Work out the speed about twice a second, smoothed a little.
-            let since = job.sampled.0.elapsed();
-            if !started || paused {
-                job.sampled = (Instant::now(), done);
-            } else if since >= Duration::from_millis(500) {
-                let rate = done.saturating_sub(job.sampled.1) as f64 / since.as_secs_f64();
-                job.speed = if job.speed == 0.0 { rate } else { job.speed * 0.7 + rate * 0.3 };
-                job.sampled = (Instant::now(), done);
-            }
-
-            ui.horizontal(|ui| {
-                ui.label(&job.label);
-                if !started {
-                    ui.weak("waiting for its turn");
-                } else if total > 0 {
-                    let bar = egui::ProgressBar::new(done as f32 / total as f32).desired_width(200.0).desired_height(10.0);
-                    ui.add(bar);
-                    ui.weak(format!("{} of {}", util::human_size(done), util::human_size(total)));
-                    if paused {
-                        ui.weak("·  paused");
-                    } else if job.speed > 1.0 {
-                        let left = (total.saturating_sub(done) as f64 / job.speed) as u64;
-                        ui.weak(format!(
-                            "·  {}/s  ·  about {} left",
-                            util::human_size(job.speed as u64),
-                            util::human_duration(left)
-                        ));
-                    }
-                } else {
-                    ui.spinner();
-                    ui.weak(format!("{} of {} items", p.done_items.load(Relaxed), job.items));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if p.cancel.load(Relaxed) {
-                        ui.weak("cancelling…");
-                    } else {
-                        if ui.button("Cancel").clicked() {
-                            p.cancel.store(true, Relaxed);
-                            // A paused job has to wake up to notice.
-                            p.paused.store(false, Relaxed);
+    /// The transfers hanging under the progress ring in the toolbar: what
+    /// each job is, how far along, how fast, and buttons to pause or cancel
+    /// it. Jobs run one at a time; the rest wait their turn.
+    pub(crate) fn jobs_popover(&mut self, ctx: &egui::Context) {
+        if self.jobs.is_empty() {
+            self.jobs_open = false;
+        }
+        let Some(anchor) = self.jobs_anchor.filter(|_| self.jobs_open) else { return };
+        let p = Palette::for_mode(ctx.global_style().visuals.dark_mode);
+        let shown = egui::Area::new(egui::Id::new("jobs_popover"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::RIGHT_TOP)
+            .fixed_pos(egui::pos2(anchor.max.x + 40.0, anchor.max.y + 8.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+                    ui.set_width(340.0);
+                    ui.label(egui::RichText::new("Transfers").font(theme::semibold(13.0)));
+                    for (n, job) in self.jobs.iter_mut().enumerate() {
+                        ui.add_space(8.0);
+                        if n > 0 {
+                            ui.separator();
+                            ui.add_space(4.0);
                         }
-                        if started && ui.button(if paused { "Resume" } else { "Pause" }).clicked() {
-                            p.paused.store(!paused, Relaxed);
-                        }
-                    }
-                    if let Ok(current) = p.current.lock() {
-                        ui.add(egui::Label::new(egui::RichText::new(util::shorten(&current, 40)).weak()).truncate());
+                        job_row(ui, &p, job);
                     }
                 });
             });
+        // A click anywhere else closes it, like a menu.
+        let clicked_away = ctx.input(|i| i.pointer.any_pressed())
+            && ctx
+                .pointer_interact_pos()
+                .is_some_and(|at| !shown.response.rect.contains(at) && !anchor.contains(at));
+        if clicked_away {
+            self.jobs_open = false;
         }
     }
 
@@ -431,5 +414,76 @@ impl App {
         if !open {
             self.network = None;
         }
+    }
+}
+
+/// One job in the transfers list.
+fn job_row(ui: &mut egui::Ui, p: &Palette, job: &mut Job) {
+    let progress = &job.progress;
+    let (done, total) = (progress.done_bytes.load(Relaxed), progress.total_bytes.load(Relaxed));
+    let (started, paused) = (progress.started.load(Relaxed), progress.paused.load(Relaxed));
+
+    // Work out the speed about twice a second, smoothed a little.
+    let since = job.sampled.0.elapsed();
+    if !started || paused {
+        job.sampled = (Instant::now(), done);
+    } else if since >= Duration::from_millis(500) {
+        let rate = done.saturating_sub(job.sampled.1) as f64 / since.as_secs_f64();
+        job.speed = if job.speed == 0.0 { rate } else { job.speed * 0.7 + rate * 0.3 };
+        job.sampled = (Instant::now(), done);
+    }
+
+    ui.horizontal(|ui| {
+        let cancelling = progress.cancel.load(Relaxed);
+        let buttons = if cancelling { 0.0 } else if started { 56.0 } else { 28.0 };
+        let label = egui::RichText::new(&job.label).font(theme::semibold(12.0));
+        ui.add_sized([ui.available_width() - buttons, 20.0], egui::Label::new(label).truncate());
+        if cancelling {
+            return;
+        }
+        let small = |ui: &mut egui::Ui, symbol: &str, tip: &str| {
+            ui.add(egui::Button::new(theme::icon(symbol, 10.0)).frame(false).min_size(egui::vec2(22.0, 20.0)))
+                .on_hover_text(tip)
+                .clicked()
+        };
+        if started && small(ui, if paused { glyph::PLAY } else { glyph::PAUSE }, if paused { "Resume" } else { "Pause" }) {
+            progress.paused.store(!paused, Relaxed);
+        }
+        if small(ui, glyph::CANCEL, "Cancel") {
+            progress.cancel.store(true, Relaxed);
+            // A paused job has to wake up to notice.
+            progress.paused.store(false, Relaxed);
+        }
+    });
+
+    // The bar: a thin track that fills with the accent.
+    let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), egui::Sense::hover());
+    ui.painter().rect_filled(bar, 3.0, p.seg);
+    if started && total > 0 {
+        let fraction = (done as f32 / total as f32).clamp(0.0, 1.0);
+        let filled = egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * fraction, bar.height()));
+        ui.painter().rect_filled(filled, 3.0, p.accent);
+    }
+
+    let detail = if progress.cancel.load(Relaxed) {
+        "Cancelling…".to_owned()
+    } else if !started {
+        "Waiting for its turn".to_owned()
+    } else if total == 0 {
+        format!("{} of {} items", progress.done_items.load(Relaxed), job.items)
+    } else {
+        let mut text = format!("{} of {}", util::human_size(done), util::human_size(total));
+        if paused {
+            text += " · paused";
+        } else if job.speed > 1.0 {
+            let left = (total.saturating_sub(done) as f64 / job.speed) as u64;
+            text += &format!(" · {}/s · about {} left", util::human_size(job.speed as u64), util::human_duration(left));
+        }
+        text
+    };
+    ui.label(egui::RichText::new(detail).font(theme::body(11.0)).color(p.muted));
+    if started && let Ok(current) = progress.current.lock() {
+        let name = egui::RichText::new(util::shorten(&current, 52)).font(theme::body(11.0)).color(p.muted);
+        ui.add(egui::Label::new(name).truncate());
     }
 }

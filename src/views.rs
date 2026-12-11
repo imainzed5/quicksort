@@ -1,192 +1,400 @@
-// What is on screen all the time: the tab strip, the toolbar with its
-// address bar, the sidebar, the folder views, the Home page, the preview
-// pane and the status bar. Nothing here changes anything on disk; clicks
-// become `Action`s.
+// What is on screen all the time: the sidebar, the toolbar (which is also
+// the window's title bar), the tab strip, the path bar and the status line,
+// plus the folder views, the Home page and the preview pane. Nothing here
+// changes anything on disk; clicks become `Action`s.
 
 use std::{
     path::{Path, PathBuf},
     sync::atomic::Ordering,
 };
 
-use eframe::egui;
+use eframe::egui::{self, Rect, Sense, pos2, vec2};
 use egui_extras::{Column, TableBuilder};
 
 use crate::{
     App, Rename, SortKey,
     actions::Action,
+    frame,
     fsops::{self, Entry},
-    icons, util,
+    icons,
+    theme::{self, Palette, glyph},
+    util,
 };
 
-impl App {
-    // ---- tab strip -------------------------------------------------------
+/// Height of the toolbar, which doubles as the window's title bar.
+pub(crate) const TOOLBAR_H: f32 = 52.0;
+pub(crate) const TABS_H: f32 = 28.0;
+pub(crate) const PATH_BAR_H: f32 = 26.0;
+pub(crate) const STATUS_H: f32 = 22.0;
 
-    pub(crate) fn tab_bar(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        egui::ScrollArea::horizontal().id_salt("tab_strip").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let closable = self.tabs.len() > 1;
-                let mut rects = Vec::with_capacity(self.tabs.len());
-                let mut dragged = None;
-                for i in 0..self.tabs.len() {
-                    let is_active = i == self.active;
-                    // The tab's own id, not its position, so that a tab being
-                    // dragged stays the same widget as it changes places.
-                    let id = if is_active { self.tab.id } else { self.tabs[i].id };
-                    let fill = if is_active { ui.visuals().selection.bg_fill } else { ui.visuals().faint_bg_color };
-                    let shown = ui.push_id(("tab", id), |ui| {
-                        egui::Frame::new()
-                            .fill(fill)
-                            .corner_radius(6.0)
-                            .inner_margin(egui::Margin::symmetric(6, 2))
-                            .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                let mut text = egui::RichText::new(self.tab_title(i));
-                                if is_active {
-                                    text = text.color(ui.visuals().selection.stroke.color);
-                                }
-                                let label =
-                                    ui.add(egui::Button::new(text).frame(false).sense(egui::Sense::click_and_drag()));
-                                if label.clicked() {
-                                    actions.push(Action::SwitchTab(i));
-                                }
-                                if label.middle_clicked() {
-                                    actions.push(Action::CloseTab(i));
-                                }
-                                if label.dragged()
-                                    && let Some(at) = label.interact_pointer_pos()
-                                {
-                                    dragged = Some((i, at));
-                                }
-                                label.context_menu(|ui| {
-                                    let mut pick = |ui: &mut egui::Ui, on: bool, text: &str, action: Action| {
-                                        if ui.add_enabled(on, egui::Button::new(text)).clicked() {
-                                            actions.push(action);
-                                            ui.close();
-                                        }
-                                    };
-                                    pick(ui, true, "Duplicate tab", Action::DuplicateTab(i));
-                                    pick(ui, closable, "Close tab  (Ctrl+W)", Action::CloseTab(i));
-                                    pick(ui, closable, "Close other tabs", Action::CloseOtherTabs(i));
-                                    ui.separator();
-                                    let any_closed = !self.closed_tabs.is_empty();
-                                    pick(ui, any_closed, "Reopen closed tab  (Ctrl+Shift+T)", Action::ReopenTab);
-                                });
-                                label.on_hover_text(format!(
-                                    "Ctrl+{} · drag to reorder · middle-click to close",
-                                    i + 1
-                                ));
-                                if closable
-                                    && ui
-                                        .add(egui::Button::new("×").frame(false))
-                                        .on_hover_text("Close tab (Ctrl+W)")
-                                        .clicked()
-                                {
-                                    actions.push(Action::CloseTab(i));
-                                }
-                            })
-                            .response
-                            .rect
-                    });
-                    rects.push(shown.inner);
-                }
-                // A dragged tab changes places with a neighbour once the
-                // mouse is past that neighbour's middle.
-                if let Some((from, at)) = dragged
-                    && let Some(to) = rects.iter().position(|r| r.x_range().contains(at.x))
-                    && to != from
-                {
-                    let middle = rects[to].center().x;
-                    if (to < from && at.x < middle) || (to > from && at.x > middle) {
-                        actions.push(Action::MoveTab(from, to));
-                    }
-                }
-                if ui.button("+").on_hover_text("New tab (Ctrl+T)").clicked() {
-                    actions.push(Action::NewTab(None));
-                }
-            });
-        });
+/// A square icon button drawn by hand: a soft fill on hover, darker while
+/// pressed. Its rect is noted in `holes` so it never drags the window.
+fn tool_button(
+    ui: &mut egui::Ui,
+    holes: &mut Vec<Rect>,
+    rect: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    glyph: &str,
+    size: f32,
+    enabled: bool,
+) -> egui::Response {
+    holes.push(rect);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let resp = ui.interact(rect, ui.id().with(id), sense);
+    let p = Palette::of(ui);
+    if enabled && resp.is_pointer_button_down_on() {
+        ui.painter().rect_filled(rect, 6.0, p.sidesel);
+    } else if enabled && resp.hovered() {
+        ui.painter().rect_filled(rect, 6.0, p.hover);
     }
+    let color = if enabled { p.fg } else { p.muted.gamma_multiply(0.5) };
+    theme::paint_icon(ui.painter(), rect.center(), glyph, size, color);
+    resp
+}
 
-    // ---- toolbar ---------------------------------------------------------
+/// The name a folder goes by: its own name, or "C:\" for a drive.
+fn folder_name(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// The sidebar symbol for one of the usual places, by its name.
+fn place_glyph(index: usize, name: &str) -> &'static str {
+    match name {
+        _ if index == 0 => glyph::PERSON,
+        "Desktop" => glyph::DESKTOP,
+        "Documents" => glyph::DOCUMENT,
+        "Downloads" => glyph::DOWNLOAD,
+        "Pictures" => glyph::PICTURE,
+        "Music" => glyph::AUDIO,
+        "Videos" => glyph::VIDEO,
+        _ => glyph::FOLDER,
+    }
+}
+
+pub(crate) fn drive_glyph(kind: crate::win::DriveKind) -> &'static str {
+    use crate::win::DriveKind;
+    match kind {
+        DriveKind::Removable => glyph::USB,
+        DriveKind::Network => glyph::GLOBE,
+        _ => glyph::DRIVE,
+    }
+}
+
+impl App {
+    // ---- toolbar (and title bar) -----------------------------------------
 
     pub(crate) fn toolbar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        ui.horizontal(|ui| {
-            let can_back = self.tab.hist_idx > 0;
-            let can_fwd = self.tab.hist_idx + 1 < self.tab.history.len();
-            if ui.add_enabled(can_back, egui::Button::new("⬅")).on_hover_text("Back (Alt+Left)").clicked() {
-                actions.push(Action::Back);
-            }
-            if ui.add_enabled(can_fwd, egui::Button::new("➡")).on_hover_text("Forward (Alt+Right)").clicked() {
-                actions.push(Action::Forward);
-            }
-            if ui
-                .add_enabled(!self.tab.at_home && self.tab.cwd.parent().is_some(), egui::Button::new("⬆"))
-                .on_hover_text("Up (Backspace)")
-                .clicked()
-            {
-                actions.push(Action::Up);
-            }
-            if ui.button("⟳").on_hover_text("Refresh (F5)").clicked() {
-                actions.push(Action::Refresh);
-            }
-            if ui.add(egui::Button::new("🏠").selected(self.tab.at_home)).on_hover_text("Home (Alt+Home)").clicked() {
-                actions.push(Action::GoHome);
-            }
+        let p = Palette::of(ui);
+        let bar = ui.max_rect();
+        ui.allocate_rect(bar, Sense::hover());
+        // All of it drags the window, except where `holes` says otherwise.
+        self.caption.drag.push(bar);
+        let mut holes = Vec::new();
+        let y = bar.center().y;
+        let mut x = bar.min.x + 10.0;
 
-            let filter_w = 180.0;
-            let right_side = filter_w + 190.0;
-            let addr_w = (ui.available_width() - right_side).max(120.0);
-            self.address_bar(ui, addr_w, actions);
+        let can_back = self.tab.hist_idx > 0;
+        let can_fwd = self.tab.hist_idx + 1 < self.tab.history.len();
+        let back = Rect::from_center_size(pos2(x + 14.0, y), vec2(28.0, 28.0));
+        if tool_button(ui, &mut holes, back, "back", glyph::CHEVRON_LEFT, 13.0, can_back)
+            .on_hover_text("Back (Alt+Left)")
+            .clicked()
+        {
+            actions.push(Action::Back);
+        }
+        x += 30.0;
+        let forward = Rect::from_center_size(pos2(x + 14.0, y), vec2(28.0, 28.0));
+        if tool_button(ui, &mut holes, forward, "forward", glyph::CHEVRON_RIGHT, 13.0, can_fwd)
+            .on_hover_text("Forward (Alt+Right)")
+            .clicked()
+        {
+            actions.push(Action::Forward);
+        }
+        x += 40.0;
 
-            // These only make sense while a folder is showing.
-            ui.add_enabled_ui(!self.tab.at_home, |ui| {
-                let before = self.tab.filter.clone();
-                let filter_box = ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.tab.filter)
-                            .id(egui::Id::new("filter_box"))
-                            .desired_width(filter_w)
-                            .hint_text("🔍 Filter · Enter searches subfolders"),
-                    )
-                    .on_hover_text("Type to filter this folder (Ctrl+F).\nPress Enter to search its subfolders too.");
-                let changed = before != self.tab.filter;
-                if filter_box.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    actions.push(Action::Search);
-                } else if changed && self.tab.search.is_some() {
-                    // The results no longer match what is typed: back to the
-                    // plain folder, filtered by the new text.
-                    self.tab.search = None;
-                    actions.push(Action::Refresh);
+        // From the right edge inwards: window buttons, search, transfers,
+        // the "more" menu, sorting and the list/thumbnail switch.
+        let mut right = bar.max.x;
+        if frame::active() {
+            right -= self.window_buttons(ui, bar, &mut holes);
+        }
+        right -= 12.0;
+
+        let search = Rect::from_min_max(pos2(right - 190.0, y - 14.0), pos2(right, y + 14.0));
+        self.search_field(ui, search, &mut holes, actions);
+        right = search.min.x - 10.0;
+
+        self.jobs_anchor = None;
+        if !self.jobs.is_empty() {
+            let ring = Rect::from_center_size(pos2(right - 14.0, y), vec2(28.0, 28.0));
+            self.transfers_ring(ui, ring, &mut holes);
+            right = ring.min.x - 6.0;
+        }
+
+        let more = Rect::from_center_size(pos2(right - 14.0, y), vec2(28.0, 28.0));
+        holes.push(more);
+        let more_resp = ui.interact(more, ui.id().with("more"), Sense::click()).on_hover_text("More");
+        let fill = if more_resp.hovered() { p.sidesel } else { p.seg };
+        ui.painter().circle_filled(more.center(), 13.0, fill);
+        theme::paint_icon(ui.painter(), more.center(), glyph::MORE, 12.0, p.fg);
+        egui::Popup::menu(&more_resp).show(|ui| self.more_menu(ui, actions));
+        right = more.min.x - 8.0;
+
+        if !self.tab.at_home {
+            let sort = Rect::from_min_max(pos2(right - 46.0, y - 14.0), pos2(right, y + 14.0));
+            holes.push(sort);
+            let sort_resp = ui.interact(sort, ui.id().with("sort"), Sense::click()).on_hover_text("Sort by");
+            if sort_resp.hovered() || sort_resp.is_pointer_button_down_on() {
+                ui.painter().rect_filled(sort, 6.0, p.hover);
+            }
+            theme::paint_icon(ui.painter(), pos2(sort.min.x + 16.0, y), glyph::SORT, 14.0, p.fg);
+            theme::paint_icon(ui.painter(), pos2(sort.max.x - 12.0, y + 1.0), glyph::CHEVRON_DOWN, 8.0, p.muted);
+            egui::Popup::menu(&sort_resp).show(|ui| self.sort_menu(ui, actions));
+            right = sort.min.x - 8.0;
+
+            let seg = Rect::from_min_max(pos2(right - 64.0, y - 13.0), pos2(right, y + 13.0));
+            ui.painter().rect_filled(seg, 7.0, p.seg);
+            for (i, (symbol, grid, tip)) in [(glyph::LIST, false, "List"), (glyph::GRID, true, "Thumbnails")].into_iter().enumerate() {
+                let half = Rect::from_min_size(seg.min + vec2(2.0 + i as f32 * 30.0, 2.0), vec2(30.0, 22.0));
+                holes.push(half);
+                let resp = ui.interact(half, ui.id().with(("view_as", i)), Sense::click()).on_hover_text(tip);
+                let on = self.grid_view == grid;
+                if on {
+                    let shadow = egui::Shadow { offset: [0, 1], blur: 3, spread: 0, color: egui::Color32::from_black_alpha(30) };
+                    ui.painter().add(shadow.as_shape(half, 5));
+                    ui.painter().rect_filled(half, 5.0, p.segon);
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(half, 5.0, p.hover);
                 }
-                if changed {
-                    self.tab.selected.clear();
-                    self.rebuild_view();
+                theme::paint_icon(ui.painter(), half.center(), symbol, 13.0, if on { p.fg } else { p.muted });
+                if resp.clicked() {
+                    self.grid_view = grid;
                 }
-
-                ui.menu_button("New", |ui| {
-                    if ui.button("Folder  (Ctrl+Shift+N)").clicked() {
-                        actions.push(Action::NewFolder);
-                        ui.close();
-                    }
-                    if ui.button("Text file").clicked() {
-                        actions.push(Action::NewFile);
-                        ui.close();
-                    }
-                });
-            });
-            ui.menu_button("View", |ui| self.view_menu(ui, actions));
-            let undo_hint = match self.undo.last() {
-                Some(op) => format!("Undo: {} (Ctrl+Z)", op.label()),
-                None => "Nothing to undo".to_owned(),
-            };
-            if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Undo")).on_hover_text(undo_hint).clicked() {
-                actions.push(Action::Undo);
             }
-        });
+            right = seg.min.x - 12.0;
+        }
+
+        // The title takes what is left; it drags the window like a caption.
+        let room = (right - x).max(0.0);
+        let painter = ui.painter();
+        if self.tab.at_home {
+            let title = theme::text_left(painter, x, y, "Home", theme::semibold(15.0), p.fg, room);
+            let date = chrono::Local::now().format("%A, %-d %B").to_string();
+            let left = room - title.width() - 10.0;
+            if left > 40.0 {
+                theme::text_left(painter, title.max.x + 10.0, y + 1.0, &date, theme::body(12.0), p.muted, left);
+            }
+        } else if let Some(query) = &self.tab.search {
+            let title = theme::text_left(painter, x, y, &format!("“{query}”"), theme::semibold(15.0), p.fg, room);
+            let left = room - title.width() - 10.0;
+            if left > 40.0 {
+                let place = format!("in {} and below", folder_name(&self.tab.cwd));
+                theme::text_left(painter, title.max.x + 10.0, y + 1.0, &place, theme::body(12.0), p.muted, left);
+            }
+        } else {
+            theme::text_left(painter, x, y, &folder_name(&self.tab.cwd), theme::semibold(15.0), p.fg, room);
+        }
+        self.caption.holes.extend(holes);
     }
 
-    fn view_menu(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        ui.checkbox(&mut self.grid_view, "Thumbnails").on_hover_text("Large tiles with picture and video previews");
+    /// Minimise, maximise and close, in the top right corner. Returns the
+    /// width they take. Windows itself hit-tests the maximise button (see
+    /// `frame`), which is what makes Snap Layouts appear over it.
+    fn window_buttons(&mut self, ui: &mut egui::Ui, bar: Rect, holes: &mut Vec<Rect>) -> f32 {
+        let p = Palette::of(ui);
+        let size = vec2(46.0, 32.0);
+        let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+        let close = Rect::from_min_size(pos2(bar.max.x - size.x, bar.min.y), size);
+        let max = close.translate(vec2(-size.x, 0.0));
+        let min = max.translate(vec2(-size.x, 0.0));
+
+        holes.push(min);
+        let resp = ui.interact(min, ui.id().with("win_min"), Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(min, 0.0, if resp.is_pointer_button_down_on() { p.sidesel } else { p.hover });
+        }
+        theme::paint_icon(ui.painter(), min.center(), glyph::MINIMIZE, 10.0, p.fg);
+        if resp.clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+
+        self.caption.max_button = Some(max);
+        let resp = ui.interact(max, ui.id().with("win_max"), Sense::click());
+        if frame::max_pressed() {
+            ui.painter().rect_filled(max, 0.0, p.sidesel);
+        } else if frame::max_hovered() || resp.hovered() {
+            ui.painter().rect_filled(max, 0.0, p.hover);
+        }
+        let symbol = if maximized { glyph::RESTORE } else { glyph::MAXIMIZE };
+        theme::paint_icon(ui.painter(), max.center(), symbol, 10.0, p.fg);
+        if resp.clicked() {
+            frame::toggle_maximized(self.hwnd);
+        }
+
+        holes.push(close);
+        let resp = ui.interact(close, ui.id().with("win_close"), Sense::click());
+        let hot = resp.hovered();
+        if hot {
+            let red = theme::hex(0xc42b1c);
+            ui.painter().rect_filled(close, 0.0, if resp.is_pointer_button_down_on() { red.gamma_multiply(0.85) } else { red });
+        }
+        let color = if hot { egui::Color32::WHITE } else { p.fg };
+        theme::paint_icon(ui.painter(), close.center(), glyph::CLOSE, 10.0, color);
+        if resp.clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        size.x * 3.0
+    }
+
+    /// The search field: typing filters the folder at once; Enter searches
+    /// its subfolders too.
+    fn search_field(&mut self, ui: &mut egui::Ui, rect: Rect, holes: &mut Vec<Rect>, actions: &mut Vec<Action>) {
+        holes.push(rect);
+        let p = Palette::of(ui);
+        let id = egui::Id::new("filter_box");
+        let enabled = !self.tab.at_home;
+        ui.painter().rect_filled(rect, 8.0, p.seg);
+        if ui.memory(|m| m.has_focus(id)) {
+            let ring = egui::Stroke::new(2.0, p.accent.gamma_multiply(0.7));
+            ui.painter().rect_stroke(rect.expand(1.0), 9.0, ring, egui::StrokeKind::Outside);
+        }
+        let muted = if enabled { p.muted } else { p.muted.gamma_multiply(0.5) };
+        theme::paint_icon(ui.painter(), pos2(rect.min.x + 15.0, rect.center().y), glyph::SEARCH, 12.0, muted);
+        let clearable = !self.tab.filter.is_empty() || self.tab.search.is_some();
+        let text_rect = Rect::from_min_max(
+            pos2(rect.min.x + 28.0, rect.min.y),
+            pos2(rect.max.x - if clearable { 26.0 } else { 8.0 }, rect.max.y),
+        );
+
+        let before = self.tab.filter.clone();
+        let edit = ui
+            .add_enabled_ui(enabled, |ui| {
+                ui.put(
+                    text_rect,
+                    egui::TextEdit::singleline(&mut self.tab.filter)
+                        .id(id)
+                        .frame(egui::Frame::NONE)
+                        .margin(egui::Margin::ZERO)
+                        .vertical_align(egui::Align::Center)
+                        .font(theme::body(13.0))
+                        .hint_text("Search"),
+                )
+            })
+            .inner
+            .on_hover_text("Type to filter this folder (Ctrl+F).\nPress Enter to search its subfolders too.");
+        let changed = before != self.tab.filter;
+        if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            actions.push(Action::Search);
+        } else if changed && self.tab.search.is_some() {
+            // The results no longer match what is typed: back to the plain
+            // folder, filtered by the new text.
+            self.tab.search = None;
+            actions.push(Action::Refresh);
+        }
+        if changed {
+            self.tab.selected.clear();
+            self.rebuild_view();
+        }
+
+        if clearable {
+            let clear = Rect::from_center_size(pos2(rect.max.x - 14.0, rect.center().y), vec2(18.0, 18.0));
+            let resp = ui.interact(clear, ui.id().with("search_clear"), Sense::click());
+            ui.painter().circle_filled(clear.center(), 7.0, if resp.hovered() { p.muted } else { p.muted.gamma_multiply(0.6) });
+            theme::paint_icon(ui.painter(), clear.center(), glyph::CANCEL, 7.0, p.seg);
+            if resp.clicked() {
+                if self.tab.search.is_some() {
+                    actions.push(Action::EndSearch);
+                } else {
+                    self.tab.filter.clear();
+                    self.rebuild_view();
+                }
+            }
+        }
+    }
+
+    /// A ring that fills as the copies and moves in the queue progress;
+    /// clicking it shows them (see `jobs_popover`).
+    fn transfers_ring(&mut self, ui: &mut egui::Ui, rect: Rect, holes: &mut Vec<Rect>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        holes.push(rect);
+        let p = Palette::of(ui);
+        let resp = ui.interact(rect, ui.id().with("transfers"), Sense::click()).on_hover_text(format!(
+            "{} transfer(s) — click to see them",
+            self.jobs.len()
+        ));
+        if resp.hovered() || self.jobs_open {
+            ui.painter().rect_filled(rect, 6.0, p.hover);
+        }
+        let (done, total) = self
+            .jobs
+            .iter()
+            .filter(|j| j.progress.started.load(Relaxed))
+            .map(|j| (j.progress.done_bytes.load(Relaxed), j.progress.total_bytes.load(Relaxed)))
+            .fold((0u64, 0u64), |(d, t), (jd, jt)| (d + jd, t + jt));
+        let center = rect.center();
+        let radius = 8.0;
+        ui.painter().circle_stroke(center, radius, egui::Stroke::new(2.2, p.line));
+        // A known total fills the ring; otherwise a quarter of it turns.
+        let (start, sweep) = if total > 0 {
+            (-std::f32::consts::FRAC_PI_2, std::f32::consts::TAU * (done as f32 / total as f32).clamp(0.0, 1.0))
+        } else {
+            let t = ui.input(|i| i.time) as f32;
+            (t * 4.0, std::f32::consts::FRAC_PI_2)
+        };
+        let steps = ((sweep / std::f32::consts::TAU) * 48.0).ceil().max(2.0) as usize;
+        let points: Vec<egui::Pos2> = (0..=steps)
+            .map(|k| {
+                let a = start + sweep * k as f32 / steps as f32;
+                center + vec2(a.cos(), a.sin()) * radius
+            })
+            .collect();
+        ui.painter().add(egui::Shape::line(points, egui::Stroke::new(2.2, p.accent)));
+        if resp.clicked() {
+            self.jobs_open = !self.jobs_open;
+        }
+        self.jobs_anchor = Some(rect);
+    }
+
+    fn sort_menu(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let (key, asc) = self.sort;
+        for (label, option) in
+            [("Name", SortKey::Name), ("Date Modified", SortKey::Modified), ("Size", SortKey::Size), ("Kind", SortKey::Type)]
+        {
+            if ui.add(egui::Button::selectable(key == option, label)).clicked() {
+                actions.push(Action::SetSort(option, asc));
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.add(egui::Button::selectable(asc, "Ascending")).clicked() {
+            actions.push(Action::SetSort(key, true));
+            ui.close();
+        }
+        if ui.add(egui::Button::selectable(!asc, "Descending")).clicked() {
+            actions.push(Action::SetSort(key, false));
+            ui.close();
+        }
+    }
+
+    fn more_menu(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let mut pick = |ui: &mut egui::Ui, enabled: bool, label: &str, action: Action| {
+            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                actions.push(action);
+                ui.close();
+            }
+        };
+        let folder = !self.tab.at_home;
+        pick(ui, folder, "New folder  (Ctrl+Shift+N)", Action::NewFolder);
+        pick(ui, folder, "New text file", Action::NewFile);
+        pick(ui, true, "New tab  (Ctrl+T)", Action::NewTab(None));
+        ui.separator();
+        let undo = match self.undo.last() {
+            Some(op) => format!("Undo: {}  (Ctrl+Z)", op.label()),
+            None => "Nothing to undo".to_owned(),
+        };
+        pick(ui, !self.undo.is_empty(), &undo, Action::Undo);
+        pick(ui, true, "Refresh  (F5)", Action::Refresh);
+        ui.separator();
         ui.checkbox(&mut self.show_hidden, "Hidden files");
         if ui
             .checkbox(&mut self.folder_sizes, "Folder sizes")
@@ -209,7 +417,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label("Theme");
             for (number, name) in ["System", "Light", "Dark"].into_iter().enumerate() {
-                if ui.selectable_label(self.theme as usize == number, name).clicked() {
+                if ui.add(egui::Button::selectable(self.theme as usize == number, name)).clicked() {
                     actions.push(Action::SetTheme(number as u8));
                 }
             }
@@ -227,40 +435,197 @@ impl App {
                 actions.push(Action::Zoom(None));
             }
         });
+        let mut native = self.native_frame;
+        if ui
+            .checkbox(&mut native, "Windows title bar")
+            .on_hover_text("Use the standard Windows title bar instead of the toolbar")
+            .changed()
+        {
+            actions.push(Action::NativeFrame(native));
+            ui.close();
+        }
     }
 
-    /// The address bar: the path as clickable pieces, or, after a click on
-    /// its empty part (or Ctrl+L), a text box with folder suggestions.
-    fn address_bar(&mut self, ui: &mut egui::Ui, width: f32, actions: &mut Vec<Action>) {
+    // ---- tab strip -------------------------------------------------------
+
+    pub(crate) fn tab_bar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let p = Palette::of(ui);
+        let strip = ui.max_rect();
+        ui.allocate_rect(strip, Sense::hover());
+        ui.painter().rect_filled(strip, 0.0, p.tabin);
+        let plus_w = 30.0;
+        let count = self.tabs.len();
+        let tab_w = (strip.width() - plus_w) / count as f32;
+        let closable = count > 1;
+        let mut rects = Vec::with_capacity(count);
+        let mut dragged = None;
+
+        for i in 0..count {
+            let is_active = i == self.active;
+            // The tab's own id, not its position, so that a tab being dragged
+            // stays the same widget as it changes places.
+            let id = if is_active { self.tab.id } else { self.tabs[i].id };
+            let rect = Rect::from_min_size(strip.min + vec2(i as f32 * tab_w, 0.0), vec2(tab_w, strip.height()));
+            rects.push(rect);
+            let resp = ui.interact(rect, ui.id().with(("tab", id)), Sense::click_and_drag());
+            let pointer_in = ui.rect_contains_pointer(rect);
+            if is_active {
+                ui.painter().rect_filled(rect, 0.0, p.bar);
+            } else if pointer_in {
+                ui.painter().rect_filled(rect, 0.0, p.hover);
+            }
+            // A thin line between two tabs that are both in the background.
+            if i > 0 && !is_active && i - 1 != self.active {
+                ui.painter().vline(rect.min.x, rect.y_range().shrink(7.0), egui::Stroke::new(1.0, p.line));
+            }
+
+            let mut on_close = false;
+            if closable && (is_active || pointer_in) {
+                let close = Rect::from_center_size(pos2(rect.min.x + 15.0, rect.center().y), vec2(18.0, 18.0));
+                let close_resp =
+                    ui.interact(close, ui.id().with(("tab_close", id)), Sense::click()).on_hover_text("Close tab (Ctrl+W)");
+                if close_resp.hovered() {
+                    ui.painter().rect_filled(close, 4.0, p.sidesel);
+                }
+                theme::paint_icon(ui.painter(), close.center(), glyph::CANCEL, 8.0, p.muted);
+                on_close = close_resp.hovered();
+                if close_resp.clicked() {
+                    actions.push(Action::CloseTab(i));
+                }
+            }
+
+            let font = if is_active { theme::semibold(12.0) } else { theme::body(12.0) };
+            let color = if is_active { p.fg } else { p.muted };
+            let galley = theme::elided(ui.painter(), &self.tab_title(i), font, color, (tab_w - 64.0).max(8.0));
+            ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
+
+            if resp.clicked() && !on_close {
+                actions.push(Action::SwitchTab(i));
+            }
+            if resp.middle_clicked() {
+                actions.push(Action::CloseTab(i));
+            }
+            if resp.dragged()
+                && let Some(at) = resp.interact_pointer_pos()
+            {
+                dragged = Some((i, at));
+            }
+            resp.context_menu(|ui| {
+                let mut pick = |ui: &mut egui::Ui, on: bool, text: &str, action: Action| {
+                    if ui.add_enabled(on, egui::Button::new(text)).clicked() {
+                        actions.push(action);
+                        ui.close();
+                    }
+                };
+                pick(ui, true, "Duplicate tab", Action::DuplicateTab(i));
+                pick(ui, closable, "Close tab  (Ctrl+W)", Action::CloseTab(i));
+                pick(ui, closable, "Close other tabs", Action::CloseOtherTabs(i));
+                ui.separator();
+                let any_closed = !self.closed_tabs.is_empty();
+                pick(ui, any_closed, "Reopen closed tab  (Ctrl+Shift+T)", Action::ReopenTab);
+            });
+            resp.on_hover_text(format!("Ctrl+{} · drag to reorder · middle-click to close", i + 1));
+        }
+
+        // The line under the toolbar runs along the strip, broken by the
+        // active tab, which joins the toolbar above it.
+        let line = egui::Stroke::new(1.0, p.line);
+        let top = strip.min.y + 0.5;
+        match rects.get(self.active) {
+            Some(active) => {
+                ui.painter().hline(strip.min.x..=active.min.x, top, line);
+                ui.painter().hline(active.max.x..=strip.max.x, top, line);
+                if self.active > 0 {
+                    ui.painter().vline(active.min.x, strip.y_range(), line);
+                }
+                ui.painter().vline(active.max.x, strip.y_range(), line);
+            }
+            None => {
+                ui.painter().hline(strip.x_range(), top, line);
+            }
+        }
+
+        let plus = Rect::from_min_max(pos2(strip.max.x - plus_w, strip.min.y), strip.max);
+        let mut unused = Vec::new();
+        if tool_button(ui, &mut unused, plus.shrink(3.0), "new_tab", glyph::ADD, 11.0, true)
+            .on_hover_text("New tab (Ctrl+T)")
+            .clicked()
+        {
+            actions.push(Action::NewTab(None));
+        }
+
+        // A dragged tab changes places with a neighbour once the mouse is
+        // past that neighbour's middle.
+        if let Some((from, at)) = dragged
+            && let Some(to) = rects.iter().position(|r| r.x_range().contains(at.x))
+            && to != from
+        {
+            let middle = rects[to].center().x;
+            if (to < from && at.x < middle) || (to > from && at.x > middle) {
+                actions.push(Action::MoveTab(from, to));
+            }
+        }
+    }
+
+    // ---- path bar --------------------------------------------------------
+
+    /// The path bar under the folder: each folder on the way down as a
+    /// clickable piece, ending in the selected item. A click on its empty
+    /// part (or Ctrl+L) turns it into a text box for typing a path.
+    pub(crate) fn path_bar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let bar = ui.max_rect();
+        ui.allocate_rect(bar, Sense::hover());
         if self.addr_editing {
-            self.address_edit(ui, width, actions);
+            self.address_edit(ui, bar, actions);
             return;
         }
-        let height = ui.spacing().interact_size.y;
-        let (rect, background) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
-        let visuals = ui.visuals();
-        ui.painter().rect_filled(rect, 4.0, visuals.extreme_bg_color);
-        ui.painter().rect_stroke(rect, 4.0, visuals.widgets.noninteractive.bg_stroke, egui::StrokeKind::Inside);
+        let p = Palette::of(ui);
+        let background = ui.interact(bar, ui.id().with("path_bar"), Sense::click());
+        let y = bar.center().y;
+        let font = theme::body(12.0);
+        let mut x = bar.min.x + 10.0;
+        let selected = self.single_selection().map(|e| (e.name.clone(), e.is_dir));
+        let zones = &mut self.drop_zones;
 
-        let inner = rect.shrink2(egui::vec2(4.0, 0.0));
-        let layout = egui::Layout::left_to_right(egui::Align::Center);
-        let mut crumbs = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(layout).id_salt("crumbs"));
-        crumbs.set_clip_rect(inner.intersect(ui.clip_rect()));
-        crumbs.spacing_mut().item_spacing.x = 1.0;
+        // One piece: symbol and name. Clickable unless `target` is None.
+        let mut piece = |ui: &mut egui::Ui, x: &mut f32, symbol: &str, name: &str, target: Option<&Path>, max_w: f32| {
+            let galley = theme::elided(ui.painter(), name, font.clone(), p.fg, max_w);
+            let rect = Rect::from_min_size(pos2(*x, y - 9.0), vec2(galley.size().x + 26.0, 18.0));
+            if let Some(path) = target {
+                let resp = ui
+                    .interact(rect, ui.id().with(("crumb", path)), Sense::click())
+                    .on_hover_text(path.display().to_string());
+                if resp.hovered() {
+                    ui.painter().rect_filled(rect, 4.0, p.hover);
+                }
+                if resp.clicked() {
+                    actions.push(Action::Go(path.to_path_buf()));
+                }
+                if resp.middle_clicked() {
+                    actions.push(Action::BackgroundTab(path.to_path_buf()));
+                }
+                zones.push((rect, path.to_path_buf()));
+            }
+            theme::paint_icon(ui.painter(), pos2(rect.min.x + 11.0, y), symbol, 12.0, p.accent);
+            ui.painter().galley(pos2(rect.min.x + 22.0, y - galley.size().y / 2.0), galley, p.fg);
+            *x = rect.max.x;
+        };
+        let chevron = |ui: &mut egui::Ui, x: &mut f32| {
+            theme::paint_icon(ui.painter(), pos2(*x + 7.0, y + 0.5), glyph::CHEVRON_RIGHT, 8.0, p.muted);
+            *x += 14.0;
+        };
+
         if self.tab.at_home {
-            crumbs.add(egui::Label::new("🏠  Home").selectable(false));
+            piece(ui, &mut x, glyph::HOME, "Home", None, 200.0);
         } else {
-            // Each folder on the way down, outermost first.
             let mut steps: Vec<&Path> = self.tab.cwd.ancestors().collect();
             steps.reverse();
-            let name_of = |step: &Path| {
-                step.file_name().map_or_else(|| step.display().to_string(), |n| n.to_string_lossy().into_owned())
-            };
-            // If they don't all fit, the outermost ones give way.
-            let mut room = inner.width() - 24.0;
+            let measure = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), font.clone(), p.fg).size().x + 40.0;
+            // If they don't all fit, the outermost folders give way.
+            let mut room = bar.width() - 30.0 - selected.as_ref().map_or(0.0, |(name, _)| measure(name).min(260.0));
             let mut first = steps.len();
             while first > 0 {
-                let needed = name_of(steps[first - 1]).chars().count() as f32 * 7.5 + 24.0;
+                let needed = measure(&folder_name(steps[first - 1]));
                 if needed > room && first < steps.len() {
                     break;
                 }
@@ -268,22 +633,22 @@ impl App {
                 first -= 1;
             }
             if first > 0 {
-                crumbs.weak("…");
+                theme::text_left(ui.painter(), x, y, "…", font.clone(), p.muted, 20.0);
+                x += 14.0;
+                chevron(ui, &mut x);
             }
             for (n, step) in steps.iter().enumerate().skip(first) {
                 if n > first {
-                    crumbs.weak("›");
+                    chevron(ui, &mut x);
                 }
-                let piece = crumbs
-                    .add(egui::Button::new(name_of(step)).frame(false))
-                    .on_hover_text(step.display().to_string());
-                self.drop_zones.push((piece.rect, step.to_path_buf()));
-                if piece.clicked() {
-                    actions.push(Action::Go(step.to_path_buf()));
-                }
-                if piece.middle_clicked() {
-                    actions.push(Action::BackgroundTab(step.to_path_buf()));
-                }
+                let symbol = if step.parent().is_none() { glyph::DRIVE } else { glyph::FOLDER };
+                piece(ui, &mut x, symbol, &folder_name(step), Some(step), 260.0);
+            }
+            if let Some((name, is_dir)) = selected {
+                chevron(ui, &mut x);
+                let symbol = if is_dir { glyph::FOLDER } else { glyph::DOCUMENT };
+                let room = (bar.max.x - x - 40.0).max(20.0);
+                piece(ui, &mut x, symbol, &name, None, room);
             }
         }
         if background.on_hover_text("Click to type a path (Ctrl+L)").clicked() {
@@ -293,7 +658,7 @@ impl App {
         }
     }
 
-    fn address_edit(&mut self, ui: &mut egui::Ui, width: f32, actions: &mut Vec<Action>) {
+    fn address_edit(&mut self, ui: &mut egui::Ui, bar: Rect, actions: &mut Vec<Action>) {
         use egui::Key;
         let id = egui::Id::new("address_bar");
         let count = self.suggest.items.len();
@@ -313,8 +678,14 @@ impl App {
             }
         }
 
-        let edit = ui.add(
-            egui::TextEdit::singleline(&mut self.tab.path_edit).id(id).desired_width(width).hint_text("Path"),
+        let field = bar.shrink2(vec2(8.0, 2.0));
+        let edit = ui.put(
+            field,
+            egui::TextEdit::singleline(&mut self.tab.path_edit)
+                .id(id)
+                .vertical_align(egui::Align::Center)
+                .font(theme::body(12.0))
+                .hint_text("Type a path and press Enter"),
         );
         let just_opened = std::mem::take(&mut self.addr_focus);
         if just_opened {
@@ -332,19 +703,21 @@ impl App {
             }
         }
 
-        // The suggestions, in a list hanging under the box.
+        // The suggestions, in a list rising above the path bar.
         let mut chosen = None;
         self.suggest.rect = None;
         if !self.suggest.items.is_empty() {
             let shown = egui::Area::new(egui::Id::new("address_suggestions"))
                 .order(egui::Order::Foreground)
-                .fixed_pos(edit.rect.left_bottom() + egui::vec2(0.0, 2.0))
+                .pivot(egui::Align2::LEFT_BOTTOM)
+                .fixed_pos(edit.rect.left_top() - vec2(0.0, 4.0))
                 .show(ui.ctx(), |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.set_min_width(edit.rect.width().min(420.0));
+                        ui.set_min_width(edit.rect.width().min(480.0));
                         for (n, folder) in self.suggest.items.iter().enumerate() {
-                            let text = format!("📁  {}", folder.display());
-                            if ui.selectable_label(self.suggest.picked == Some(n), text).clicked() {
+                            let text = egui::RichText::new(folder.display().to_string());
+                            let row = ui.add(egui::Button::selectable(self.suggest.picked == Some(n), text));
+                            if row.clicked() {
                                 chosen = Some(folder.clone());
                             }
                         }
@@ -352,7 +725,8 @@ impl App {
                 });
             self.suggest.rect = Some(shown.response.rect);
         }
-        let over_list = self.suggest.rect.is_some_and(|rect| ui.ctx().pointer_latest_pos().is_some_and(|at| rect.contains(at)));
+        let over_list =
+            self.suggest.rect.is_some_and(|rect| ui.ctx().pointer_latest_pos().is_some_and(|at| rect.contains(at)));
 
         let mut close = false;
         if let Some(folder) = chosen {
@@ -381,17 +755,32 @@ impl App {
     // ---- sidebar ---------------------------------------------------------
 
     pub(crate) fn sidebar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.add_space(4.0);
-            if ui.selectable_label(self.tab.at_home, "🏠  Home").clicked() {
-                actions.push(Action::GoHome);
-            }
-            let at_home = self.tab.at_home;
-            let cwd = &self.tab.cwd;
+        let p = Palette::of(ui);
+        let full = ui.max_rect();
+        let (header, _) = ui.allocate_exact_size(vec2(full.width(), TOOLBAR_H), Sense::hover());
+        self.caption.drag.push(header);
+        let badge = Rect::from_center_size(pos2(header.min.x + 28.0, header.center().y), vec2(22.0, 22.0));
+        ui.painter().rect_filled(badge, 6.0, p.accent_fill);
+        theme::paint_icon(ui.painter(), badge.center(), glyph::FOLDER, 12.0, egui::Color32::WHITE);
+        theme::text_left(
+            ui.painter(),
+            badge.max.x + 9.0,
+            header.center().y,
+            "QuickSort",
+            theme::semibold(13.0),
+            p.fg,
+            header.max.x - badge.max.x - 16.0,
+        );
+
+        let at_home = self.tab.at_home;
+        let cwd = self.tab.cwd.clone();
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             let zones = &mut self.drop_zones;
-            // One clickable folder; `pinned` adds "Unpin" to its menu.
-            let mut place = |ui: &mut egui::Ui, text: String, path: &PathBuf, pinned: bool| {
-                let row = ui.selectable_label(!at_home && path == cwd, text).on_hover_text(path.display().to_string());
+            // One folder: click goes there, middle-click opens it in a tab.
+            let mut place = |ui: &mut egui::Ui, symbol: &str, name: &str, detail: Option<String>, path: &PathBuf, pinned: bool| {
+                let row = side_row(ui, &p, symbol, name, detail.as_deref(), !at_home && *path == cwd)
+                    .on_hover_text(path.display().to_string());
                 zones.push((row.rect, path.clone()));
                 if row.clicked() {
                     actions.push(Action::Go(path.clone()));
@@ -411,32 +800,29 @@ impl App {
                 });
             };
 
+            side_section(ui, &p, "Favorites");
+            let home = side_row(ui, &p, glyph::HOME, "Home", None, at_home);
+            for (i, (name, path)) in self.places.iter().enumerate() {
+                place(ui, place_glyph(i, name), name, None, path, false);
+            }
             if !self.pinned.is_empty() {
-                ui.add_space(10.0);
-                ui.weak("PINNED");
+                side_section(ui, &p, "Pinned");
                 for path in &self.pinned {
-                    let name =
-                        path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-                    place(ui, format!("📌  {}", util::shorten(&name, 22)), path, true);
+                    place(ui, glyph::FOLDER, &folder_name(path), None, path, true);
                 }
             }
-            ui.add_space(10.0);
-            ui.weak("PLACES");
-            for (name, path) in &self.places {
-                place(ui, format!("📁  {name}"), path, false);
-            }
-            ui.add_space(10.0);
-            ui.weak("DRIVES");
+            side_section(ui, &p, "Locations");
             for drive in &self.drives {
-                place(ui, format!("🖴  {}", drive.path.display()), &drive.path, false);
+                let free = (drive.total > 0).then(|| util::human_size(drive.free));
+                place(ui, drive_glyph(drive.kind), &drive.display_name(), free, &drive.path, false);
             }
-            ui.add_space(10.0);
-            ui.weak("MORE");
-            if ui.selectable_label(self.trash.is_some(), "🗑  Recycle Bin").clicked() {
-                actions.push(Action::OpenTrash);
-            }
-            if ui.selectable_label(self.network.is_some(), "🌐  Network").clicked() {
-                actions.push(Action::OpenNetwork);
+            let network = side_row(ui, &p, glyph::NETWORK, "Network", None, self.network.is_some());
+            let bin = side_row(ui, &p, glyph::DELETE, "Recycle Bin", None, self.trash.is_some());
+            ui.add_space(12.0);
+            for (row, action) in [(home, Action::GoHome), (network, Action::OpenNetwork), (bin, Action::OpenTrash)] {
+                if row.clicked() {
+                    actions.push(action);
+                }
             }
         });
     }
@@ -808,60 +1194,62 @@ impl App {
         });
     }
 
-    // ---- status bar ------------------------------------------------------
+    // ---- status line -----------------------------------------------------
 
+    /// One quiet line under the path bar: how many items, how many picked
+    /// and the space left, in the middle; the latest message on the right.
     pub(crate) fn status_bar(&self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            if self.tab.at_home {
-                ui.label("Home");
-                if self.busy_ops > 0 {
-                    ui.spinner();
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add(egui::Label::new(&self.status).truncate());
-                });
-                return;
+        let p = Palette::of(ui);
+        let bar = ui.max_rect();
+        ui.allocate_rect(bar, Sense::hover());
+        let y = bar.center().y;
+        let font = theme::body(11.0);
+
+        let free = self
+            .drives
+            .iter()
+            .find(|d| self.tab.cwd.starts_with(&d.path))
+            .filter(|d| d.total > 0)
+            .map(|d| format!(", {} available", util::human_size(d.free)));
+        let summary = if self.tab.at_home {
+            let full = self.drives.iter().filter(|d| d.used() > 0.9).count();
+            match (self.drives.len(), full) {
+                (0, _) => "Looking for drives…".to_owned(),
+                (1, 0) => "1 drive".to_owned(),
+                (n, 0) => format!("{n} drives"),
+                (n, f) => format!("{n} drive{}, {f} almost full", if n == 1 { "" } else { "s" }),
             }
-            let mut text = match &self.tab.search {
-                Some(query) => format!("{} results for \"{query}\" in this folder and below", self.tab.view.len()),
-                None => format!("{} items", self.tab.view.len()),
+        } else if self.tab.loading && self.tab.view.is_empty() {
+            if self.tab.search.is_some() { "Searching… (Esc to stop)".to_owned() } else { "Loading…".to_owned() }
+        } else {
+            let shown = self.tab.view.len();
+            let mut text = match (&self.tab.search, self.tab.selected.len()) {
+                (Some(_), 0) => format!("{shown} result{}", if shown == 1 { "" } else { "s" }),
+                (None, 0) if shown != self.tab.entries.len() => format!("{shown} of {} items", self.tab.entries.len()),
+                (None, 0) => format!("{shown} item{}", if shown == 1 { "" } else { "s" }),
+                (_, picked) => format!("{picked} of {shown} selected"),
             };
-            if self.tab.view.len() != self.tab.entries.len() {
-                text += &format!(" (of {})", self.tab.entries.len());
-            }
-            if !self.tab.selected.is_empty() {
-                let bytes: u64 = self
-                    .tab
-                    .selected
-                    .iter()
-                    .filter_map(|&i| self.tab.entries.get(i))
-                    .filter(|e| !e.is_dir)
-                    .map(|e| e.size)
-                    .sum();
-                text += &format!("   ·   {} selected", self.tab.selected.len());
-                if bytes > 0 {
-                    text += &format!(" ({})", util::human_size(bytes));
-                }
-            }
-            ui.label(text);
-            if self.tab.loading || self.busy_ops > 0 {
-                ui.spinner();
-            }
+            text += free.as_deref().unwrap_or("");
             if self.tab.loading {
-                ui.weak(if self.tab.search.is_some() { "searching… (Esc to stop)" } else { "loading…" });
-            } else if let Some(t) = self.tab.load_time {
-                ui.weak(format!("listed in {:.1} ms", t.as_secs_f64() * 1000.0));
+                text += if self.tab.search.is_some() { " · searching…" } else { " · loading…" };
             }
-            // Free space on the drive being shown, from the last drive scan.
-            if let Some(drive) = self.drives.iter().find(|d| self.tab.cwd.starts_with(&d.path))
-                && drive.total > 0
-            {
-                ui.weak(format!("·   {} free", util::human_size(drive.free)));
+            text
+        };
+        let resp = ui.interact(bar, ui.id().with("status"), Sense::hover());
+        let middle = ui.painter().text(pos2(bar.center().x, y), egui::Align2::CENTER_CENTER, &summary, font.clone(), p.muted);
+        if let Some(t) = self.tab.load_time.filter(|_| !self.tab.at_home) {
+            resp.on_hover_text(format!("Listed in {:.1} ms", t.as_secs_f64() * 1000.0));
+        }
+        if self.tab.loading || self.busy_ops > 0 {
+            let spot = Rect::from_center_size(pos2(middle.min.x - 12.0, y), vec2(11.0, 11.0));
+            egui::Spinner::new().size(11.0).color(p.muted).paint_at(ui, spot);
+        }
+        if !self.status.is_empty() {
+            let room = bar.max.x - middle.max.x - 36.0;
+            if room > 30.0 {
+                theme::text_right(ui.painter(), bar.max.x - 12.0, y, &self.status, font, p.muted, room);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(egui::Label::new(&self.status).truncate());
-            });
-        });
+        }
     }
 
     // ---- Home page -------------------------------------------------------
@@ -1186,4 +1574,36 @@ fn list_row(ui: &mut egui::Ui, icon: &str, title: &str, detail: &str, hover: &st
         clicked
     })
     .inner
+}
+
+// ---- sidebar building blocks ---------------------------------------------
+
+fn side_section(ui: &mut egui::Ui, p: &Palette, title: &str) {
+    ui.add_space(10.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    theme::text_left(ui.painter(), rect.min.x + 18.0, rect.center().y + 1.0, title, theme::semibold(11.0), p.muted, rect.width() - 24.0);
+}
+
+/// One sidebar row: an accent symbol, a name and, optionally, a quiet
+/// detail on the right (the free space of a drive).
+fn side_row(ui: &mut egui::Ui, p: &Palette, symbol: &str, name: &str, detail: Option<&str>, selected: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+    let row = rect.shrink2(vec2(10.0, 1.0));
+    if selected {
+        ui.painter().rect_filled(row, 6.0, p.sidesel);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(row, 6.0, p.hover);
+    }
+    let y = row.center().y;
+    theme::paint_icon(ui.painter(), pos2(row.min.x + 15.0, y), symbol, 14.0, p.accent);
+    let mut room = row.width() - 38.0;
+    if let Some(detail) = detail {
+        let galley = theme::elided(ui.painter(), detail, theme::body(11.0), p.muted, 70.0);
+        let width = galley.size().x;
+        ui.painter().galley(pos2(row.max.x - 8.0 - width, y - galley.size().y / 2.0), galley, p.muted);
+        room -= width + 10.0;
+    }
+    let font = if selected { theme::semibold(13.0) } else { theme::body(13.0) };
+    theme::text_left(ui.painter(), row.min.x + 30.0, y, name, font, p.fg, room);
+    resp
 }

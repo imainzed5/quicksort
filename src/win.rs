@@ -388,7 +388,7 @@ pub fn accent_color() -> Option<u32> {
         )
     };
     // Stored as 0xAABBGGRR.
-    (status == 0).then(|| ((data & 0xff) << 16) | (data & 0xff00) | ((data >> 16) & 0xff))
+    (status == 0).then_some(((data & 0xff) << 16) | (data & 0xff00) | ((data >> 16) & 0xff))
 }
 
 /// (total bytes, bytes free to this user) for the drive holding `path`.

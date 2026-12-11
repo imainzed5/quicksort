@@ -53,6 +53,8 @@ pub(crate) enum Action {
     /// Open a terminal in the selected folder, or the one being shown.
     Terminal,
     SortBy(SortKey),
+    /// Sort by this key, in this direction (true = ascending).
+    SetSort(SortKey, bool),
     SelectAll,
     MoveCursor(i64, bool),
     /// Jump to the next name starting with these letters.
@@ -90,6 +92,8 @@ pub(crate) enum Action {
     RetryFailed,
     CloseReport,
     SetTheme(u8),
+    /// Use the standard Windows title bar (true) or the app's own.
+    NativeFrame(bool),
     /// Change the zoom by this much; `None` = back to 100%.
     Zoom(Option<f32>),
 
@@ -370,6 +374,7 @@ impl App {
                 // The lists re-sort themselves when they see the setting change.
                 self.sort = if self.sort.0 == key { (key, !self.sort.1) } else { (key, true) };
             }
+            Action::SetSort(key, asc) => self.sort = (key, asc),
 
             // ---- Windows itself -------------------------------------------
             Action::Properties(for_folder) => {
@@ -662,6 +667,14 @@ impl App {
                 }
             }
             Action::Unpin(path) => self.pinned.retain(|p| *p != path),
+            Action::NativeFrame(native) => {
+                self.native_frame = native;
+                if native {
+                    crate::frame::uninstall(self.hwnd);
+                } else {
+                    crate::frame::install(self.hwnd, ctx);
+                }
+            }
             Action::SetTheme(theme) => {
                 self.theme = theme;
                 ctx.set_theme(crate::theme_preference(theme));

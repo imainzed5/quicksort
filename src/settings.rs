@@ -36,6 +36,8 @@ pub struct Settings {
     /// The second pane's location, if the window was split.
     pub second_pane: Option<Option<PathBuf>>,
     pub pinned: Vec<PathBuf>,
+    /// Use the standard Windows title bar instead of the app's own.
+    pub native_frame: bool,
 }
 
 impl Default for Settings {
@@ -56,6 +58,7 @@ impl Default for Settings {
             active_tab: 0,
             second_pane: None,
             pinned: Vec::new(),
+            native_frame: false,
         }
     }
 }
@@ -91,6 +94,7 @@ impl Settings {
         line("zoom", format!("{:.2}", self.zoom));
         line("preview", self.preview.to_string());
         line("folder_sizes", self.folder_sizes.to_string());
+        line("native_frame", self.native_frame.to_string());
         for tab in &self.tabs {
             line("tab", location_text(tab));
         }
@@ -123,6 +127,7 @@ impl Settings {
                 "zoom" => s.zoom = value.parse().unwrap_or(1.0),
                 "preview" => s.preview = flag,
                 "folder_sizes" => s.folder_sizes = flag,
+                "native_frame" => s.native_frame = flag,
                 "tab" if !value.is_empty() => s.tabs.push(parse_location(value)),
                 "active_tab" => s.active_tab = value.parse().unwrap_or(0),
                 "second_pane" if !value.is_empty() => s.second_pane = Some(parse_location(value)),
@@ -210,6 +215,7 @@ mod tests {
             active_tab: 1,
             second_pane: Some(Some(PathBuf::from(r"D:\"))),
             pinned: vec![PathBuf::from(r"D:\Work")],
+            native_frame: true,
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
         let home_pane = Settings { second_pane: Some(None), ..Settings::default() };
