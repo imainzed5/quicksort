@@ -807,7 +807,7 @@ impl App {
             if !self.pinned.is_empty() {
                 side_section(ui, &p, "Pinned");
                 for path in &self.pinned {
-                    place(ui, glyph::FOLDER, &folder_name(path), None, path, true);
+                    place(ui, glyph::PIN, &folder_name(path), None, path, true);
                 }
             }
             side_section(ui, &p, "Locations");

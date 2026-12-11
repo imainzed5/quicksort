@@ -22,10 +22,6 @@ use eframe::egui::{
 /// Segoe Fluent Icons code points (Segoe MDL2 Assets on Windows 10 has the
 /// same ones for nearly all of these).
 pub mod glyph {
-    pub const BACK: &str = "\u{E72B}";
-    pub const FORWARD: &str = "\u{E72A}";
-    pub const UP: &str = "\u{E74A}";
-    pub const REFRESH: &str = "\u{E72C}";
     pub const HOME: &str = "\u{E80F}";
     pub const CHEVRON_LEFT: &str = "\u{E76B}";
     pub const CHEVRON_RIGHT: &str = "\u{E76C}";
@@ -35,7 +31,6 @@ pub mod glyph {
     pub const ADD: &str = "\u{E710}";
     pub const CANCEL: &str = "\u{E711}";
     pub const MORE: &str = "\u{E712}";
-    pub const UNDO: &str = "\u{E7A7}";
     pub const FOLDER: &str = "\u{E8B7}";
     pub const DOCUMENT: &str = "\u{E8A5}";
     pub const DOWNLOAD: &str = "\u{E896}";
@@ -55,7 +50,6 @@ pub mod glyph {
     pub const OPEN: &str = "\u{E8E5}";
     pub const COPY: &str = "\u{E8C8}";
     pub const ZIP: &str = "\u{F012}";
-    pub const NEW_FOLDER: &str = "\u{E8F4}";
     pub const MINIMIZE: &str = "\u{E921}";
     pub const MAXIMIZE: &str = "\u{E922}";
     pub const RESTORE: &str = "\u{E923}";
@@ -64,9 +58,6 @@ pub mod glyph {
     pub const PAUSE: &str = "\u{E769}";
     pub const PLAY: &str = "\u{E768}";
     pub const PERSON: &str = "\u{E77B}";
-    pub const PREVIEW_PANE: &str = "\u{E8A0}";
-    pub const TWO_PANES: &str = "\u{F57C}";
-    pub const SYNC: &str = "\u{E895}";
 }
 
 /// The accent colour as 0xRRGGBB, read from Windows once at start-up.
