@@ -176,7 +176,7 @@ impl App {
             }
             if !i.modifiers.alt {
                 // In the grid, up and down move a whole row of tiles.
-                let grid = self.grid_view;
+                let grid = self.tab.grid;
                 let row = if grid { self.grid_cols.max(1) as i64 } else { 1 };
                 // Counted, not just noticed: a held key can repeat more than
                 // once between two frames, and every repeat is a step.

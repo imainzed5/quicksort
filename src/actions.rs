@@ -316,13 +316,10 @@ impl App {
                 }
             }
             Action::DuplicateTab(i) => {
-                let location = if i == self.active {
-                    self.tab.location()
-                } else {
-                    let Some(tab) = self.tabs.get(i) else { return };
-                    tab.location()
-                };
-                let tab = self.fresh_tab(location);
+                let source = if i == self.active { &self.tab } else { self.tabs.get(i).unwrap_or(&self.tab) };
+                let (location, sort, grid) = (source.location(), source.sort, source.grid);
+                let mut tab = self.fresh_tab(location);
+                (tab.sort, tab.grid) = (sort, grid);
                 self.tabs.push(tab);
                 self.move_tab(self.tabs.len() - 1, i + 1);
             }
@@ -420,9 +417,9 @@ impl App {
             }
             Action::SortBy(key) => {
                 // The lists re-sort themselves when they see the setting change.
-                self.sort = if self.sort.0 == key { (key, !self.sort.1) } else { (key, true) };
+                self.tab.sort = if self.tab.sort.0 == key { (key, !self.tab.sort.1) } else { (key, true) };
             }
-            Action::SetSort(key, asc) => self.sort = (key, asc),
+            Action::SetSort(key, asc) => self.tab.sort = (key, asc),
 
             // ---- Windows itself -------------------------------------------
             Action::Properties(for_folder) => {

@@ -167,7 +167,7 @@ impl App {
                 let half = Rect::from_min_size(seg.min + vec2(2.0 + i as f32 * 30.0, 2.0), vec2(30.0, 22.0));
                 holes.push(half);
                 let resp = ui.interact(half, ui.id().with(("view_as", i)), Sense::click()).on_hover_text(tip);
-                let on = self.grid_view == grid;
+                let on = self.tab.grid == grid;
                 if on {
                     let shadow = egui::Shadow { offset: [0, 1], blur: 3, spread: 0, color: egui::Color32::from_black_alpha(30) };
                     ui.painter().add(shadow.as_shape(half, 5));
@@ -177,7 +177,7 @@ impl App {
                 }
                 theme::paint_icon(ui.painter(), half.center(), symbol, 13.0, if on { p.fg } else { p.muted });
                 if resp.clicked() {
-                    self.grid_view = grid;
+                    self.tab.grid = grid;
                 }
             }
             right = seg.min.x - 12.0;
@@ -370,7 +370,7 @@ impl App {
 
     fn sort_menu(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         theme::menu_look(ui);
-        let (key, asc) = self.sort;
+        let (key, asc) = self.tab.sort;
         for (label, option) in
             [("Name", SortKey::Name), ("Date Modified", SortKey::Modified), ("Size", SortKey::Size), ("Kind", SortKey::Type)]
         {
@@ -850,7 +850,7 @@ impl App {
     pub(crate) fn pane_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>, dual: bool) {
         // Sorting and hidden files are settings for the whole window; a pane
         // catches up with a change the next time it is drawn.
-        let stamp = (self.sort.0, self.sort.1, self.show_hidden);
+        let stamp = (self.tab.sort.0, self.tab.sort.1, self.show_hidden);
         if self.tab.in_folder() && self.tab.view_stamp != stamp {
             if self.tab.view_stamp.2 != stamp.2 {
                 self.tab.selected.clear();
@@ -895,7 +895,7 @@ impl App {
             self.bin_page(ui, actions);
         } else if self.tab.page == Page::Network {
             self.network_page(ui, actions);
-        } else if self.grid_view {
+        } else if self.tab.grid {
             self.file_grid(ui, actions);
         } else {
             self.file_list(ui, actions);

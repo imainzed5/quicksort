@@ -211,7 +211,7 @@ impl App {
     ) {
         let (header, _) = ui.allocate_exact_size(vec2(full.width(), HEADER_H), Sense::hover());
         ui.painter().hline(header.x_range(), header.max.y - 0.5, Stroke::new(1.0, p.line));
-        let (sort_key, sort_asc) = self.sort;
+        let (sort_key, sort_asc) = self.tab.sort;
         let font = theme::body(11.5);
         for c in (0..4).filter(|&c| shown[c]) {
             let (a, b) = edges[c];

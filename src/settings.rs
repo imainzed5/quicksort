@@ -19,11 +19,24 @@ const HOME_MARK: &str = "*home*";
 const BIN_MARK: &str = "*bin*";
 const NETWORK_MARK: &str = "*network*";
 
+/// How one tab shows its folders: sort order, and list or thumbnails.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TabView {
+    /// As `Settings::sort_key`.
+    pub sort_key: u8,
+    pub sort_asc: bool,
+    pub grid: bool,
+}
+
+/// One open tab: where it is and, if known, how it shows things.
+pub type SavedTab = (Place, Option<TabView>);
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub width: f32,
     pub height: f32,
     pub maximized: bool,
+    /// The tab in use's sort and view, for tabs saved without their own:
     /// 0 = name, 1 = date modified, 2 = type, 3 = size.
     pub sort_key: u8,
     pub sort_asc: bool,
@@ -35,10 +48,10 @@ pub struct Settings {
     pub preview: bool,
     pub folder_sizes: bool,
     /// Open tabs in order.
-    pub tabs: Vec<Place>,
+    pub tabs: Vec<SavedTab>,
     pub active_tab: usize,
-    /// The second pane's place, if the window was split.
-    pub second_pane: Option<Place>,
+    /// The second pane's tab, if the window was split.
+    pub second_pane: Option<SavedTab>,
     pub pinned: Vec<PathBuf>,
     /// Use the standard Windows title bar instead of the app's own.
     pub native_frame: bool,
@@ -87,6 +100,28 @@ fn location_text(location: &Place) -> String {
     }
 }
 
+/// A tab as "place|sort,rising,grid" ('|' can't be in a path).
+fn tab_text((place, view): &SavedTab) -> String {
+    let mut text = location_text(place);
+    if let Some(v) = view {
+        text += &format!("|{},{},{}", v.sort_key, u8::from(v.sort_asc), u8::from(v.grid));
+    }
+    text
+}
+
+fn parse_tab(text: &str) -> SavedTab {
+    let (place, view) = match text.split_once('|') {
+        Some((place, view)) => (place, view),
+        None => (text, ""),
+    };
+    let numbers: Vec<u8> = view.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+    let view = match numbers[..] {
+        [key, asc, grid] => Some(TabView { sort_key: key.min(3), sort_asc: asc != 0, grid: grid != 0 }),
+        _ => None,
+    };
+    (parse_location(place), view)
+}
+
 fn parse_location(text: &str) -> Place {
     match text {
         HOME_MARK => Place::Home,
@@ -119,11 +154,11 @@ impl Settings {
         line("native_frame", self.native_frame.to_string());
         line("columns", self.columns.map(|c| format!("{c:.3}")).join(","));
         for tab in &self.tabs {
-            line("tab", location_text(tab));
+            line("tab", tab_text(tab));
         }
         line("active_tab", self.active_tab.to_string());
-        if let Some(location) = &self.second_pane {
-            line("second_pane", location_text(location));
+        if let Some(tab) = &self.second_pane {
+            line("second_pane", tab_text(tab));
         }
         for path in &self.pinned {
             line("pin", path.display().to_string());
@@ -152,9 +187,9 @@ impl Settings {
                 "folder_sizes" => s.folder_sizes = flag,
                 "native_frame" => s.native_frame = flag,
                 "columns" => s.columns = parse_columns(value).unwrap_or(s.columns),
-                "tab" if !value.is_empty() => s.tabs.push(parse_location(value)),
+                "tab" if !value.is_empty() => s.tabs.push(parse_tab(value)),
                 "active_tab" => s.active_tab = value.parse().unwrap_or(0),
-                "second_pane" if !value.is_empty() => s.second_pane = Some(parse_location(value)),
+                "second_pane" if !value.is_empty() => s.second_pane = Some(parse_tab(value)),
                 "pin" if !value.is_empty() => s.pinned.push(PathBuf::from(value)),
                 _ => {}
             }
@@ -236,21 +271,33 @@ mod tests {
             preview: true,
             folder_sizes: true,
             tabs: vec![
-                Place::Home,
-                Place::Folder(PathBuf::from(r"C:\Users\me\My = odd folder")),
-                Place::Folder(PathBuf::from(r"\\nas\share")),
-                Place::Bin,
-                Place::Network,
+                (Place::Home, None),
+                (
+                    Place::Folder(PathBuf::from(r"C:\Users\me\My = odd folder")),
+                    Some(TabView { sort_key: 1, sort_asc: false, grid: true }),
+                ),
+                (Place::Folder(PathBuf::from(r"\\nas\share")), Some(TabView { sort_key: 3, sort_asc: true, grid: false })),
+                (Place::Bin, None),
+                (Place::Network, None),
             ],
             active_tab: 1,
-            second_pane: Some(Place::Folder(PathBuf::from(r"D:\"))),
+            second_pane: Some((Place::Folder(PathBuf::from(r"D:\")), Some(TabView { sort_key: 0, sort_asc: true, grid: true }))),
             pinned: vec![PathBuf::from(r"D:\Work")],
             native_frame: true,
             columns: [0.5, 0.2, 0.125, 0.175],
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
-        let home_pane = Settings { second_pane: Some(Place::Home), ..Settings::default() };
+        let home_pane = Settings { second_pane: Some((Place::Home, None)), ..Settings::default() };
         assert_eq!(Settings::parse(&home_pane.to_text()), home_pane);
+    }
+
+    #[test]
+    fn a_tab_saved_before_it_had_a_view_of_its_own_still_opens() {
+        let s = Settings::parse("tab=C:\\Work\ntab=*home*\ntab=D:\\Photos|9,1,1\ntab=E:\\x|garbage\n");
+        assert_eq!(s.tabs[0], (Place::Folder(PathBuf::from(r"C:\Work")), None));
+        assert_eq!(s.tabs[1], (Place::Home, None));
+        assert_eq!(s.tabs[2], (Place::Folder(PathBuf::from(r"D:\Photos")), Some(TabView { sort_key: 3, sort_asc: true, grid: true })));
+        assert_eq!(s.tabs[3], (Place::Folder(PathBuf::from(r"E:\x")), None));
     }
 
     #[test]

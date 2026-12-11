@@ -46,7 +46,7 @@ use eframe::egui;
 
 use actions::Action;
 use fsops::{DriveInfo, Entry, Msg, PathKind, RecentFile, UndoOp};
-use settings::Settings;
+use settings::{SavedTab, Settings, TabView};
 use transfer::{Failure, OnConflict, PasteRequest, Progress, Work};
 
 fn main() -> eframe::Result {
@@ -287,6 +287,10 @@ struct Tab {
     needs_reload: bool,
     /// The folder changed while it was being listed; list it once more.
     reload_again: bool,
+    /// How it sorts (key, rising) and whether it shows thumbnails: each
+    /// tab its own, as in Finder.
+    sort: (SortKey, bool),
+    grid: bool,
     /// Sort and hidden-file settings its `view` was built with.
     view_stamp: (SortKey, bool, bool),
     /// When `view` was last sorted, and whether entries have arrived since.
@@ -337,6 +341,8 @@ impl Tab {
             search: None,
             needs_reload: true,
             reload_again: false,
+            sort: (SortKey::Name, true),
+            grid: false,
             view_stamp: (SortKey::Name, true, false),
             sorted_at: Instant::now(),
             view_stale: false,
@@ -345,6 +351,19 @@ impl Tab {
             expanded: HashSet::new(),
             requested: HashSet::new(),
         }
+    }
+
+    /// The tab as the settings file keeps it.
+    fn saved(&self) -> SavedTab {
+        let view = TabView { sort_key: self.sort.0.index(), sort_asc: self.sort.1, grid: self.grid };
+        (self.location(), Some(view))
+    }
+
+    /// Sort and show like `view`.
+    fn with_view(mut self, view: TabView) -> Self {
+        self.sort = (SortKey::ALL[view.sort_key as usize % 4], view.sort_asc);
+        self.grid = view.grid;
+        self
     }
 
     fn location(&self) -> Place {
@@ -423,8 +442,6 @@ struct App {
     gen_counter: u64,
 
     show_hidden: bool,
-    sort: (SortKey, bool),
-    grid_view: bool,
     grid_cols: usize,
     /// Share of the list's width for Name, Date Modified, Size and Kind.
     columns: [f32; 4],
@@ -574,13 +591,15 @@ impl App {
 
         // The tabs from last time, or a single Home tab.
         let mut next_tab_id = 0;
-        let mut make_tab = |location: Place| {
+        // Tabs saved before each had its own view take the window's.
+        let default_view = TabView { sort_key: saved.sort_key, sort_asc: saved.sort_asc, grid: saved.grid_view };
+        let mut make_tab = |(location, view): SavedTab| {
             next_tab_id += 1;
-            Tab::new(next_tab_id, location, &home)
+            Tab::new(next_tab_id, location, &home).with_view(view.unwrap_or(default_view))
         };
         let mut tabs: Vec<Tab> = saved.tabs.iter().cloned().map(&mut make_tab).collect();
         if tabs.is_empty() {
-            tabs.push(make_tab(Place::Home));
+            tabs.push(make_tab((Place::Home, None)));
         }
         let mut active = saved.active_tab.min(tabs.len() - 1);
         // A path on the command line opens in a tab of its own. What it is
@@ -594,7 +613,7 @@ impl App {
                     startup_path = None;
                 }
                 None => {
-                    tabs.push(make_tab(Place::Home));
+                    tabs.push(make_tab((Place::Home, None)));
                     active = tabs.len() - 1;
                 }
             }
@@ -620,8 +639,6 @@ impl App {
             pane_rects: [egui::Rect::NOTHING; 2],
             gen_counter: 0,
             show_hidden: saved.show_hidden,
-            sort: (SortKey::ALL[saved.sort_key as usize % 4], saved.sort_asc),
-            grid_view: saved.grid_view,
             grid_cols: 1,
             columns: saved.columns,
             theme: saved.theme,
@@ -693,23 +710,23 @@ impl App {
     fn snapshot(&self) -> Settings {
         // Only called between frames, when `tab` is the left pane's tab.
         let tabs = (0..self.tabs.len())
-            .map(|i| if i == self.active { self.tab.location() } else { self.tabs[i].location() })
+            .map(|i| if i == self.active { self.tab.saved() } else { self.tabs[i].saved() })
             .collect();
         Settings {
             width: self.window_size[0],
             height: self.window_size[1],
             maximized: self.maximized,
-            sort_key: self.sort.0.index(),
-            sort_asc: self.sort.1,
+            sort_key: self.tab.sort.0.index(),
+            sort_asc: self.tab.sort.1,
             show_hidden: self.show_hidden,
-            grid_view: self.grid_view,
+            grid_view: self.tab.grid,
             theme: self.theme,
             zoom: self.zoom,
             preview: self.preview,
             folder_sizes: self.folder_sizes,
             tabs,
             active_tab: self.active,
-            second_pane: self.pane2.as_ref().map(Tab::location),
+            second_pane: self.pane2.as_ref().map(Tab::saved),
             pinned: self.pinned.clone(),
             native_frame: self.native_frame,
             columns: self.columns,
@@ -843,9 +860,12 @@ impl App {
         if i == self.active { self.tab.title() } else { self.tabs[i].title() }
     }
 
+    /// A new tab at `location`, sorting and showing like the tab in use.
     fn fresh_tab(&mut self, location: Place) -> Tab {
         self.next_tab_id += 1;
-        Tab::new(self.next_tab_id, location, &self.home_dir)
+        let mut tab = Tab::new(self.next_tab_id, location, &self.home_dir);
+        (tab.sort, tab.grid) = (self.tab.sort, self.tab.grid);
+        tab
     }
 
     /// Put the on-screen tab back in its slot and bring tab `i` on screen.
@@ -860,7 +880,7 @@ impl App {
         self.watch(None);
         self.tab.rename = None;
         self.tab.rename_after_load = None;
-        self.tab.view_stamp = (self.sort.0, self.sort.1, self.show_hidden);
+        self.tab.view_stamp = (self.tab.sort.0, self.tab.sort.1, self.show_hidden);
         self.addr_editing = false;
         std::mem::swap(&mut self.tab, &mut self.tabs[self.active]);
         self.active = i;
@@ -879,7 +899,7 @@ impl App {
             self.remember_dir(self.tab.cwd.clone());
             self.load(ctx);
         } else {
-            if self.tab.view_stamp != (self.sort.0, self.sort.1, self.show_hidden) {
+            if self.tab.view_stamp != (self.tab.sort.0, self.tab.sort.1, self.show_hidden) {
                 self.rebuild_view();
             }
             self.watch(self.tab.search.is_none().then(|| self.tab.cwd.clone()));
@@ -1226,7 +1246,7 @@ impl App {
         let cursor = self.tab.cursor.and_then(|pos| self.tab.view.get(pos).copied());
         let anchor = self.tab.anchor.and_then(|pos| self.tab.view.get(pos).copied());
 
-        let (key, asc) = self.sort;
+        let (key, asc) = self.tab.sort;
         let order = |&a: &usize, &b: &usize| {
             let (a, b) = (&entries[a], &entries[b]);
             // Folders always come first, whatever the sort direction.
@@ -1470,7 +1490,7 @@ impl App {
                         let path = e.path.clone();
                         self.size_cache.insert(path, (bytes, Instant::now()));
                         // Sorted by size, the folder now belongs elsewhere.
-                        resort[right as usize] = self.sort.0 == SortKey::Size;
+                        resort[right as usize] = self.pane_mut(right).sort.0 == SortKey::Size;
                     }
                 }
                 Msg::Drives(drives) => self.drives = drives,
