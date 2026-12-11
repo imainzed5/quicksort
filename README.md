@@ -6,20 +6,28 @@ QuickSort exists because Windows Explorer gets slow and stops responding. Its on
 
 ## Features
 
+**The window**
+
+- **A calm, Finder-like look** — a full-height sidebar, a toolbar with the folder name as its title, tabs, and a path bar and status line along the bottom. Segoe UI, Windows' own Fluent icons and your Windows accent colour, in light or dark.
+- **The app's own title bar** — the toolbar doubles as the title bar. Resizing from every edge, Snap Layouts on the maximise button, dragging by empty space and the window menu all still work. "Windows title bar" in the More menu brings back the standard one.
+
 **Getting around**
 
+- **Sidebar** — Favorites (Home and your usual folders), Pinned folders, and Locations: each drive with its name and free space, Network and the Recycle Bin.
 - **Tabs** — each tab keeps its own folder, history and selection. Drag to reorder, duplicate, reopen a closed tab. Open tabs come back the next time you start.
-- **Two panes** — two folders side by side (`Ctrl+D`), with "Copy / Move to other pane" and drag and drop between them.
-- **Breadcrumb address bar** — click any part of the path to jump there; click the empty part (or `Ctrl+L`) to type a path, with folder suggestions as you type.
-- **Home dashboard** — drives with free space, your usual places, recent folders and recent files at a glance.
+- **Two panes** — two folders side by side (`Ctrl+D`), each with a header naming its folder; the one in use is underlined in the accent. "Copy / Move to other pane" and drag and drop work between them.
+- **Path bar** — along the bottom: click any part of the path to jump there; click the empty part (or `Ctrl+L`) to type a path, with folder suggestions as you type.
+- **Home** — your usual places as folders with how many items each holds, a card per drive showing how full it is (in red, with a warning, once it is over 90%), recently changed files as thumbnails, and recent folders.
 - **Pinned folders** — pin any folder to the sidebar.
 - **Search** — filter the current folder as you type, or press Enter to search its subfolders. Typing over the list jumps to the name you type.
 - **Network** — browse computers and shares, or type `\\server\share` in the address bar.
 
 **Looking at files**
 
-- **List and thumbnail views** — real Windows file icons, plus picture previews in thumbnail view. Names sort the way people read them (`file2` before `file10`).
-- **Preview pane** (`Ctrl+P`) — a large picture or the start of a text file, with details; for a folder, how much is inside.
+- **List view** — zebra rows and a selection in the accent colour; columns Name, Date Modified, Size and Kind, which you can resize by dragging. Dates read "Today, 10:22"; kinds read "PNG image" or "PDF document". Names sort the way people read them (`file2` before `file10`).
+- **Folders open in place** — click the triangle before a folder (or press `Right`) to show what is inside, indented under it, as deep as you like; `Left` closes it again. Opened folders stay open after a refresh.
+- **Thumbnail view** — picture previews where Windows can make them, folders drawn in the accent colour.
+- **Preview pane** (`Ctrl+P`) — the picture, name and kind, an Information list (modified, exact size, the folder it is in), buttons for Open, Copy path, Zip and more, and the start of a text file. For a folder, how much is inside.
 - **Folder sizes** — optionally add up the contents of each folder in the Size column.
 - **Theme and text size** — light, dark or follow Windows; zoom with `Ctrl +` / `Ctrl -`.
 - **Auto-refresh** — the list updates when the folder changes on disk.
@@ -40,7 +48,7 @@ QuickSort exists because Windows Explorer gets slow and stops responding. Its on
 
 - **A name clash stops and asks** before anything is touched: Keep both / Replace / Skip, for all of them or name by name.
 - **Replace never destroys the old file first.** The new file is written beside it and swapped in only once it is complete, so a failed or cancelled copy leaves the original intact.
-- **Queue, pause and cancel** — jobs run one at a time; each shows progress, speed and time remaining, and can be paused or cancelled. A cancelled copy removes what it had made so far.
+- **Queue, pause and cancel** — jobs run one at a time; a progress ring in the toolbar opens their list, where each shows progress, speed and time remaining, and can be paused or cancelled. A cancelled copy removes what it had made so far.
 - **Free space is checked first**, not discovered an hour in.
 - **Every problem is listed** — one locked file does not stop the rest, and the items that failed can be retried on their own.
 
@@ -85,10 +93,11 @@ cargo test
 | `Alt+Enter` | Properties |
 | `Backspace`, `Alt+Up` | Go to the parent folder |
 | `Alt+Left` / `Alt+Right` | Back / forward |
-| `Alt+Home` | Home dashboard |
+| `Alt+Home` | Home |
 | `F5` | Refresh |
-| `Ctrl+L` | Type a path in the address bar |
-| `Ctrl+F` | Focus the filter box (Enter searches subfolders, `Esc` ends the search) |
+| `Ctrl+L` | Type a path in the path bar |
+| `Ctrl+F` | Focus the search field (Enter searches subfolders, `Esc` ends the search) |
+| `Right` / `Left` | In the list: open up or close the folder at the cursor, or step into or out of one |
 | Letters | Jump to the name that starts with what you type |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / cut / paste |
 | `Ctrl+Z` | Undo |
@@ -105,14 +114,19 @@ cargo test
 - **Threading:** workers send results to the UI over a channel and request a repaint. Each listing carries a generation number, so a result for a folder you have already left is dropped.
 - **Drawing only what is needed:** only visible rows are built; column texts are written once when a folder is read; a folder still streaming in is re-sorted a few times a second rather than once per batch; icons and thumbnails live in a cache with a memory budget.
 - **Windows integration:** the clipboard, copy engine, change notifications and network enumeration call Win32 directly; the shell menu, drag and drop, icons and thumbnails go through COM using the [`windows`](https://crates.io/crates/windows) crate.
+- **Look:** fonts come from the Windows font folder (Segoe UI, Segoe Fluent Icons, with egui's own fonts as a fallback) and the accent colour from the registry. The title bar is the app's own: a small hook in front of the window's message handler removes the Windows caption but keeps the frame, so resizing and Snap behave as usual.
 
 | File | Purpose |
 | --- | --- |
 | `src/main.rs` | App state, tabs, the two panes, navigation, receiving worker results |
 | `src/actions.rs` | Everything the user can do, as values, and what each one does |
 | `src/input.rs` | Keyboard and mouse-button shortcuts |
-| `src/views.rs` | Tab strip, toolbar, address bar, sidebar, list, grid, Home, preview pane |
-| `src/dialogs.rs` | Job progress, name-clash and delete questions, batch rename, Recycle Bin, Network |
+| `src/views.rs` | Sidebar, toolbar, tab strip, path bar, status line, preview pane |
+| `src/list.rs` | The folder list (with folders opened in place) and the thumbnail grid |
+| `src/home.rs` | The Home page |
+| `src/theme.rs` | Fonts, icons, colours (light, dark, the Windows accent) and drawing helpers |
+| `src/frame.rs` | The app's own title bar: resize edges, dragging, Snap Layouts |
+| `src/dialogs.rs` | Transfers list, name-clash and delete questions, batch rename, Recycle Bin, Network |
 | `src/fsops.rs` | Folder listing, search, rename, create, delete, undo, drive and home scans |
 | `src/transfer.rs` | Copy and move engine: queue, pause, cancel, safe replace, error list |
 | `src/archive.rs` | Zip and unzip |
@@ -120,15 +134,16 @@ cargo test
 | `src/shell.rs` | Shell context menu, Properties, drag-out, icons and thumbnails (COM) |
 | `src/icons.rs` | Icon and thumbnail cache with background loaders |
 | `src/settings.rs` | Saved settings and session |
-| `src/util.rs` | Sizes, dates, natural sorting, name checks |
-| `src/win.rs` | Raw Win32 helpers: clipboard, long paths, drives, change notifications, network |
+| `src/util.rs` | Sizes, dates, kinds of file, natural sorting, name checks |
+| `src/win.rs` | Raw Win32 helpers: clipboard, long paths, drives and their names, change notifications, network, accent colour |
 
 ## Status and known limits
 
 QuickSort is at an early stage (version 0.1.0).
 
 - Windows only.
-- The copy engine, undo, rename, zip, folder watcher, settings and icon cache are covered by unit tests (`cargo test`). The newer parts of the interface — two panes, tab dragging, batch rename, the per-name clash choices and the pause button — have had only light hands-on testing so far.
+- The copy engine, undo, rename, zip, folder watcher, settings and icon cache are covered by unit tests (`cargo test`). The newer parts of the interface — the app's own title bar, folders opened in place, two panes, tab dragging, batch rename, the per-name clash choices and the pause button — have had only light hands-on testing so far.
+- Folders opened in place are not watched for changes; press `F5` to bring them up to date.
 - Undo cannot bring back a file that was replaced or deleted permanently. Undoing a copy or a new item sends it to the Recycle Bin.
 - Zip only: other archive formats, and password-protected zips, are not supported.
 - There is no separate "This PC" page; drives are shown on Home and in the sidebar.
