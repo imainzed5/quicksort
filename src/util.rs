@@ -22,13 +22,6 @@ pub fn human_size(bytes: u64) -> String {
     }
 }
 
-pub fn format_time(time: Option<SystemTime>) -> String {
-    match time {
-        Some(t) => chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d %H:%M").to_string(),
-        None => String::new(),
-    }
-}
-
 /// A count with its thousands marked: 6348 becomes "6,348".
 pub fn grouped(n: u64) -> String {
     let digits = n.to_string();

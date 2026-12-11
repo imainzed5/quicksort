@@ -1,11 +1,10 @@
 // What comes and goes: the progress bars of running jobs, the questions
-// the app asks (name clashes, permanent delete), the batch-rename window,
-// the list of what went wrong, and the Recycle Bin and Network windows.
+// the app asks (name clashes, permanent delete), the batch-rename window
+// and the list of what went wrong, all in one card style (`Sheet`).
 
 use std::{
-    path::PathBuf,
     sync::atomic::Ordering::Relaxed,
-    time::{Duration, Instant, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use eframe::egui;
@@ -13,8 +12,7 @@ use eframe::egui;
 use crate::{
     App, Job,
     actions::Action,
-    fsops,
-    theme::{self, Palette, glyph},
+    theme::{self, Palette, Tone, glyph},
     transfer::OnConflict,
     util,
 };
@@ -291,139 +289,150 @@ impl App {
         }
     }
 
-    /// The Recycle Bin as a window: what is in it, restore, delete for good.
-    pub(crate) fn trash_window(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        let Some(bin) = &mut self.trash else { return };
-        let mut open = true;
-        egui::Window::new("Recycle Bin").open(&mut open).default_size([640.0, 420.0]).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let picked = bin.selected.len();
-                if ui.add_enabled(picked > 0, egui::Button::new(format!("Restore ({picked})"))).clicked() {
-                    actions.push(Action::TrashRestore);
+    /// "Delete forever?" for the Recycle Bin page: the items picked there,
+    /// or (emptying it) everything in it.
+    pub(crate) fn bin_confirm_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some(bin) = &self.trash else { return };
+        let Some(everything) = bin.confirm else { return };
+        let count = if everything { bin.items.len() } else { bin.selected.len() };
+        let title = match (everything, count) {
+            (true, _) => "Empty the Recycle Bin?".to_owned(),
+            (false, 1) => "Delete this item forever?".to_owned(),
+            (false, n) => format!("Delete {n} items forever?"),
+        };
+        let text = match (everything, count) {
+            (true, 1) => "The one item in it will be deleted for good. This can't be undone.".to_owned(),
+            (true, n) => format!("All {} items in it will be deleted for good. This can't be undone.", util::grouped(n as u64)),
+            (false, _) => "It can't be put back afterwards. This can't be undone.".to_owned(),
+        };
+        let names: Vec<String> = if everything {
+            Vec::new()
+        } else {
+            bin.items.iter().filter(|b| bin.selected.contains(&b.item.id)).map(|b| b.item.name.to_string_lossy().into_owned()).collect()
+        };
+        let delete = if everything { "Empty Bin" } else { "Delete Forever" };
+        let sheet = Sheet {
+            id: "bin_confirm",
+            symbol: glyph::DELETE,
+            danger: true,
+            title: &title,
+            text: &text,
+            width: 380.0,
+            buttons: &[("Cancel", Tone::Plain, true), (delete, Tone::Danger, true)],
+            // Deleting for good is never what Enter does.
+            enter: None,
+        };
+        match sheet.show(ctx, |ui| name_list(ui, &names)) {
+            Answer::Button(1) => actions.push(Action::TrashPurge(everything)),
+            Answer::Button(_) | Answer::Dismissed => {
+                if let Some(bin) = &mut self.trash {
+                    bin.confirm = None;
                 }
-                if ui.add_enabled(picked > 0, egui::Button::new("Delete forever…")).clicked() {
-                    bin.confirm = Some(false);
-                }
-                if ui.add_enabled(!bin.items.is_empty(), egui::Button::new("Empty Recycle Bin…")).clicked() {
-                    bin.confirm = Some(true);
-                }
-                if ui.button("Refresh").clicked() {
-                    actions.push(Action::OpenTrash);
-                }
-                if bin.loading {
-                    ui.spinner();
-                }
-            });
-            if let Some(everything) = bin.confirm {
-                let count = if everything { bin.items.len() } else { bin.selected.len() };
-                ui.horizontal(|ui| {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        format!("Permanently delete {count} item(s)? This cannot be undone."),
-                    );
-                    if ui.button("Delete forever").clicked() {
-                        actions.push(Action::TrashPurge(everything));
-                        bin.confirm = None;
-                    }
-                    if ui.button("Keep").clicked() {
-                        bin.confirm = None;
-                    }
-                });
             }
-            ui.separator();
-            if bin.items.is_empty() && !bin.loading {
-                ui.weak("The Recycle Bin is empty.");
-            }
-            egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, 20.0, bin.items.len(), |ui, range| {
-                for i in range {
-                    let item = &bin.items[i];
-                    ui.horizontal(|ui| {
-                        let mut on = bin.selected.contains(&i);
-                        if ui.checkbox(&mut on, util::shorten(&item.name.to_string_lossy(), 44)).changed() {
-                            if on {
-                                bin.selected.insert(i);
-                            } else {
-                                bin.selected.remove(&i);
-                            }
-                        }
-                        let deleted = UNIX_EPOCH + Duration::from_secs(item.time_deleted.max(0) as u64);
-                        ui.weak(format!(
-                            "{}  ·  from {}",
-                            util::format_time(Some(deleted)),
-                            util::shorten(&item.original_parent.display().to_string(), 50)
-                        ));
-                    });
-                }
-            });
-        });
-        if !open {
-            self.trash = None;
-        }
-    }
-
-    /// Computers and shared folders found on the local network.
-    pub(crate) fn network_window(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        let Some(net) = &mut self.network else { return };
-        let mut open = true;
-        let mut ask_shares = None;
-        egui::Window::new("Network").open(&mut open).default_size([420.0, 360.0]).show(ctx, |ui| {
-            ui.weak("You can also type a path such as \\\\server\\share in the address bar.");
-            ui.separator();
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match &net.servers {
-                None => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Looking for computers… this can take a while.");
-                    });
-                }
-                Some(servers) if servers.is_empty() => {
-                    ui.label("No computers found. Network discovery may be turned off in Windows.");
-                }
-                Some(servers) => {
-                    for server in servers {
-                        let is_open = net.open_server.as_deref() == Some(server.as_str());
-                        if ui.selectable_label(is_open, with_icon(ui, glyph::DESKTOP, server)).clicked() {
-                            ask_shares = Some(server.clone());
-                        }
-                        if is_open {
-                            ui.indent(server, |ui| match &net.shares {
-                                None => {
-                                    ui.spinner();
-                                }
-                                Some(shares) if shares.is_empty() => {
-                                    ui.weak("No shared folders visible.");
-                                }
-                                Some(shares) => {
-                                    for share in shares {
-                                        if ui.selectable_label(false, with_icon(ui, glyph::FOLDER, share)).clicked() {
-                                            actions.push(Action::Go(PathBuf::from(share)));
-                                        }
-                                    }
-                                }
-                            });
-                        }
-                    }
-                }
-            });
-        });
-        if let Some(server) = ask_shares {
-            net.open_server = Some(server.clone());
-            net.shares = None;
-            fsops::spawn_network_scan(Some(server), self.tx.clone(), ctx.clone());
-        }
-        if !open {
-            self.network = None;
+            Answer::None => {}
         }
     }
 }
 
-/// An accent icon followed by a name, as one label.
-fn with_icon(ui: &egui::Ui, symbol: &str, text: &str) -> egui::text::LayoutJob {
+/// How a dialog was answered this frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Answer {
+    /// Not yet.
+    None,
+    /// The button at this place in `Sheet::buttons` (or Enter, for `enter`).
+    Button(usize),
+    /// Escape.
+    Dismissed,
+}
+
+/// The card every question is asked in, centred over the dimmed window:
+/// a symbol, a title and a line or two of text, then what the dialog adds,
+/// then its answer buttons on the right, as in a Mac alert.
+pub(crate) struct Sheet<'a> {
+    pub id: &'a str,
+    pub symbol: &'a str,
+    /// A red symbol: the question is about losing something.
+    pub danger: bool,
+    pub title: &'a str,
+    pub text: &'a str,
+    pub width: f32,
+    /// The answers, left to right: (label, tone, enabled).
+    pub buttons: &'a [(&'a str, Tone, bool)],
+    /// The button Enter presses, if any.
+    pub enter: Option<usize>,
+}
+
+impl Sheet<'_> {
+    pub(crate) fn show(self, ctx: &egui::Context, add: impl FnOnce(&mut egui::Ui)) -> Answer {
+        let visuals = ctx.global_style().visuals.clone();
+        let p = Palette::for_mode(visuals.dark_mode);
+        let frame = egui::Frame::new()
+            .fill(visuals.window_fill)
+            .stroke(egui::Stroke::new(1.0, p.line))
+            .corner_radius(12)
+            .inner_margin(egui::Margin::same(20))
+            .shadow(visuals.window_shadow);
+        let mut clicked = None;
+        let shown = egui::Modal::new(egui::Id::new(self.id))
+            .frame(frame)
+            .backdrop_color(egui::Color32::from_black_alpha(if p.dark { 110 } else { 50 }))
+            .show(ctx, |ui| {
+                ui.set_width(self.width);
+                ui.horizontal_top(|ui| {
+                    let (badge, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+                    let tint = if self.danger { p.warn } else { p.accent };
+                    ui.painter().rect_filled(badge, 10.0, tint.gamma_multiply(0.16));
+                    theme::paint_icon(ui.painter(), badge.center(), self.symbol, 19.0, tint);
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(self.width - 54.0);
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.add_space(1.0);
+                        ui.label(egui::RichText::new(self.title).font(theme::semibold(15.0)).color(p.fg));
+                        if !self.text.is_empty() {
+                            ui.label(egui::RichText::new(self.text).font(theme::body(13.0)).color(p.muted));
+                        }
+                        add(ui);
+                    });
+                });
+                ui.add_space(18.0);
+                clicked = theme::button_row(ui, self.buttons);
+            });
+        if let Some(n) = clicked {
+            return Answer::Button(n);
+        }
+        if !shown.is_top_modal || shown.any_popup_open {
+            return Answer::None;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            return Answer::Dismissed;
+        }
+        match self.enter {
+            Some(n) if self.buttons.get(n).is_some_and(|b| b.2) && ctx.input(|i| i.key_pressed(egui::Key::Enter)) => {
+                Answer::Button(n)
+            }
+            _ => Answer::None,
+        }
+    }
+}
+
+/// Up to six names, one a line, and how many more there are.
+fn name_list(ui: &mut egui::Ui, names: &[String]) {
+    if names.is_empty() {
+        return;
+    }
     let p = Palette::of(ui);
-    let mut job = egui::text::LayoutJob::default();
-    job.append(symbol, 0.0, egui::TextFormat::simple(theme::icon_font(13.0), p.accent));
-    job.append(text, 8.0, egui::TextFormat::simple(theme::body(13.0), p.fg));
-    job
+    ui.add_space(6.0);
+    egui::Frame::new().fill(p.card).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 3.0;
+        for name in names.iter().take(6) {
+            ui.label(egui::RichText::new(util::shorten(name, 48)).font(theme::body(12.5)).color(p.fg));
+        }
+        if names.len() > 6 {
+            ui.label(egui::RichText::new(format!("and {} more", names.len() - 6)).font(theme::body(12.0)).color(p.muted));
+        }
+    });
 }
 
 /// One job in the transfers list.

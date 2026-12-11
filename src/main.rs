@@ -20,6 +20,7 @@ mod fsops;
 mod icons;
 mod input;
 mod list;
+mod pages;
 mod settings;
 mod shell;
 mod theme;
@@ -77,21 +78,66 @@ impl SortKey {
     }
 }
 
-/// The Recycle Bin window.
-struct TrashBin {
-    items: Vec<trash::TrashItem>,
-    selected: HashSet<usize>,
-    loading: bool,
-    /// A "delete forever" waiting for a yes: Some(true) = empty the whole bin.
-    confirm: Option<bool>,
+/// What a tab shows: a folder, or one of the app's own pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Page {
+    Folder,
+    Home,
+    Bin,
+    Network,
 }
 
-/// The Network window.
-struct NetworkView {
+/// Where a tab is, as its history, the closed tabs and the settings keep it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Place {
+    Folder(PathBuf),
+    Home,
+    Bin,
+    Network,
+}
+
+impl Place {
+    fn page(&self) -> Page {
+        match self {
+            Place::Folder(_) => Page::Folder,
+            Place::Home => Page::Home,
+            Place::Bin => Page::Bin,
+            Place::Network => Page::Network,
+        }
+    }
+
+    /// The name a tab or a pane shows for one of the app's own pages.
+    pub(crate) fn page_title(page: Page) -> &'static str {
+        match page {
+            Page::Folder => "",
+            Page::Home => "Home",
+            Page::Bin => "Recycle Bin",
+            Page::Network => "Network",
+        }
+    }
+}
+
+/// The Recycle Bin page's contents and what is picked in it. One for the
+/// whole window: every tab that shows the bin shows the same one.
+pub(crate) struct TrashBin {
+    pub(crate) items: Vec<fsops::BinItem>,
+    /// Picked items, by their id in the bin (it survives a re-sort).
+    pub(crate) selected: HashSet<std::ffi::OsString>,
+    /// Where a Shift-click range starts, as a row in the current order.
+    pub(crate) anchor: Option<usize>,
+    /// Column it is sorted by (see `pages::BIN_LABELS`) and whether rising.
+    pub(crate) sort: (usize, bool),
+    pub(crate) loading: bool,
+    /// A "delete forever" waiting for a yes: Some(true) = empty the whole bin.
+    pub(crate) confirm: Option<bool>,
+}
+
+/// The Network page: computers found, and the shares of the one opened.
+pub(crate) struct NetworkView {
     /// None while still looking.
-    servers: Option<Vec<String>>,
-    open_server: Option<String>,
-    shares: Option<Vec<String>>,
+    pub(crate) servers: Option<Vec<String>>,
+    pub(crate) open_server: Option<String>,
+    pub(crate) shares: Option<Vec<String>>,
 }
 
 /// A copy, move, zip or unzip that is waiting in the queue or running.
@@ -200,11 +246,12 @@ struct Suggest {
 struct Tab {
     /// Stable identity, so each tab keeps its own scroll position.
     id: u64,
-    /// True while the Home dashboard is showing instead of a folder.
-    at_home: bool,
+    /// What it shows. `cwd` is kept while a page is showing, so the folder
+    /// is still known (and is where a new folder would go) on the way back.
+    page: Page,
     cwd: PathBuf,
-    /// Visited locations; `None` is the Home page.
-    history: Vec<Option<PathBuf>>,
+    /// Visited places, oldest first.
+    history: Vec<Place>,
     hist_idx: usize,
 
     entries: Vec<Entry>,
@@ -258,12 +305,15 @@ struct Tab {
 }
 
 impl Tab {
-    /// A tab at `location` (`None` = Home). Nothing is listed until it is shown.
-    fn new(id: u64, location: Option<PathBuf>, home_dir: &Path) -> Self {
+    /// A tab at `location`. Nothing is listed until it is shown.
+    fn new(id: u64, location: Place, home_dir: &Path) -> Self {
         Self {
             id,
-            at_home: location.is_none(),
-            cwd: location.clone().unwrap_or_else(|| home_dir.to_path_buf()),
+            page: location.page(),
+            cwd: match &location {
+                Place::Folder(path) => path.clone(),
+                _ => home_dir.to_path_buf(),
+            },
             history: vec![location],
             hist_idx: 0,
             entries: Vec::new(),
@@ -296,13 +346,27 @@ impl Tab {
         }
     }
 
-    fn location(&self) -> Option<PathBuf> {
-        (!self.at_home).then(|| self.cwd.clone())
+    fn location(&self) -> Place {
+        match self.page {
+            Page::Folder => Place::Folder(self.cwd.clone()),
+            Page::Home => Place::Home,
+            Page::Bin => Place::Bin,
+            Page::Network => Place::Network,
+        }
+    }
+
+    fn in_folder(&self) -> bool {
+        self.page == Page::Folder
+    }
+
+    /// The folder it shows, if it is showing one.
+    fn folder(&self) -> Option<PathBuf> {
+        self.in_folder().then(|| self.cwd.clone())
     }
 
     fn title(&self) -> String {
-        if self.at_home {
-            return "Home".to_owned();
+        if !self.in_folder() {
+            return Place::page_title(self.page).to_owned();
         }
         // A drive root has no file name; show "C:\" itself.
         let name = self
@@ -343,7 +407,7 @@ struct App {
     next_tab_id: u64,
     home_dir: PathBuf,
     /// Recently closed tabs, for "reopen closed tab".
-    closed_tabs: Vec<Option<PathBuf>>,
+    closed_tabs: Vec<Place>,
 
     /// The second pane's tab while the window is split in two.
     pane2: Option<Tab>,
@@ -507,32 +571,32 @@ impl App {
 
         // The tabs from last time, or a single Home tab.
         let mut next_tab_id = 0;
-        let mut make_tab = |location: Option<PathBuf>| {
+        let mut make_tab = |location: Place| {
             next_tab_id += 1;
             Tab::new(next_tab_id, location, &home)
         };
         let mut tabs: Vec<Tab> = saved.tabs.iter().cloned().map(&mut make_tab).collect();
         if tabs.is_empty() {
-            tabs.push(make_tab(None));
+            tabs.push(make_tab(Place::Home));
         }
         let mut active = saved.active_tab.min(tabs.len() - 1);
         // A path on the command line opens in a tab of its own. What it is
         // (a folder, a file, nothing) is found out by a worker.
         let mut startup_path = std::env::args_os().nth(1).map(PathBuf::from);
         if let Some(path) = &startup_path {
-            match tabs.iter().position(|tab| tab.location().as_ref() == Some(path)) {
+            match tabs.iter().position(|tab| tab.folder().as_ref() == Some(path)) {
                 // Already open from last time: show that tab, don't add a twin.
                 Some(open) => {
                     active = open;
                     startup_path = None;
                 }
                 None => {
-                    tabs.push(make_tab(None));
+                    tabs.push(make_tab(Place::Home));
                     active = tabs.len() - 1;
                 }
             }
         }
-        let placeholder = Tab::new(u64::MAX, None, &home);
+        let placeholder = Tab::new(u64::MAX, Place::Home, &home);
         let tab = std::mem::replace(&mut tabs[active], placeholder);
         let pane2 = saved.second_pane.clone().map(&mut make_tab);
 
@@ -737,7 +801,7 @@ impl App {
 
     /// The folder showing in the pane that is not being worked in.
     fn other_pane_dir(&self) -> Option<PathBuf> {
-        self.pane2.as_ref().and_then(Tab::location)
+        self.pane2.as_ref().and_then(Tab::folder)
     }
 
     fn toggle_dual(&mut self, ctx: &egui::Context) {
@@ -775,7 +839,7 @@ impl App {
         if i == self.active { self.tab.title() } else { self.tabs[i].title() }
     }
 
-    fn fresh_tab(&mut self, location: Option<PathBuf>) -> Tab {
+    fn fresh_tab(&mut self, location: Place) -> Tab {
         self.next_tab_id += 1;
         Tab::new(self.next_tab_id, location, &self.home_dir)
     }
@@ -803,9 +867,9 @@ impl App {
     /// Bring the tab that just came on screen up to date.
     fn show_tab(&mut self, ctx: &egui::Context) {
         let reload = std::mem::take(&mut self.tab.needs_reload);
-        if self.tab.at_home {
+        if !self.tab.in_folder() {
             if reload {
-                self.enter_home(ctx);
+                self.enter_page(self.tab.page, ctx);
             }
         } else if reload {
             self.remember_dir(self.tab.cwd.clone());
@@ -825,14 +889,14 @@ impl App {
         self.tab.path_edit = self.location_text();
     }
 
-    fn new_tab(&mut self, location: Option<PathBuf>, ctx: &egui::Context) {
+    fn new_tab(&mut self, location: Place, ctx: &egui::Context) {
         let tab = self.fresh_tab(location);
         self.tabs.push(tab);
         self.switch_tab(self.tabs.len() - 1, ctx);
     }
 
     fn background_tab(&mut self, path: PathBuf) {
-        let tab = self.fresh_tab(Some(path));
+        let tab = self.fresh_tab(Place::Folder(path));
         self.tabs.push(tab);
     }
 
@@ -882,7 +946,10 @@ impl App {
 
     /// What the address bar shows when it isn't being edited.
     fn location_text(&self) -> String {
-        if self.tab.at_home { "Home".to_owned() } else { self.tab.cwd.display().to_string() }
+        match self.tab.page {
+            Page::Folder => self.tab.cwd.display().to_string(),
+            page => Place::page_title(page).to_owned(),
+        }
     }
 
     fn remember_dir(&mut self, path: PathBuf) {
@@ -895,9 +962,14 @@ impl App {
         fsops::save_recent_dirs(&self.recent_dirs);
     }
 
-    /// Show the Home dashboard and refresh its figures in the background.
-    fn enter_home(&mut self, ctx: &egui::Context) {
-        self.tab.at_home = true;
+    /// Show one of the app's own pages and bring what it shows up to date
+    /// in the background.
+    fn enter_page(&mut self, page: Page, ctx: &egui::Context) {
+        if page == Page::Folder {
+            self.load(ctx);
+            return;
+        }
+        self.tab.page = page;
         self.tab.needs_reload = false;
         // A new listing id makes any folder listing still running stop.
         self.gen_counter += 1;
@@ -918,6 +990,34 @@ impl App {
         self.tab.path_edit = self.location_text();
         self.watch(None);
 
+        match page {
+            Page::Home => self.refresh_home(ctx),
+            Page::Bin => {
+                let bin = self.trash.get_or_insert_with(|| TrashBin {
+                    items: Vec::new(),
+                    selected: HashSet::new(),
+                    anchor: None,
+                    sort: (2, false),
+                    loading: true,
+                    confirm: None,
+                });
+                bin.loading = true;
+                fsops::spawn_trash_list(self.tx.clone(), ctx.clone());
+            }
+            Page::Network => {
+                // Looking for computers is slow, so what was found is kept;
+                // Refresh on the page forgets it and looks again.
+                if self.network.is_none() {
+                    self.network = Some(NetworkView { servers: None, open_server: None, shares: None });
+                    fsops::spawn_network_scan(None, self.tx.clone(), ctx.clone());
+                }
+            }
+            Page::Folder => {}
+        }
+    }
+
+    /// Ask the workers for Home's figures again.
+    fn refresh_home(&mut self, ctx: &egui::Context) {
         fsops::spawn_drive_scan(self.tx.clone(), ctx.clone());
         let places: Vec<PathBuf> = self.places.iter().map(|(_, p)| p.clone()).collect();
         let recent_roots = self
@@ -929,13 +1029,20 @@ impl App {
         fsops::spawn_home_scan(places, recent_roots, self.recent_dirs.clone(), self.tx.clone(), ctx.clone());
     }
 
-    fn go_home(&mut self, ctx: &egui::Context) {
-        if !self.tab.at_home {
+    /// Go to one of the app's own pages, as a step in the tab's history.
+    fn go_to_page(&mut self, page: Page, ctx: &egui::Context) {
+        if self.tab.page != page {
+            let place = match page {
+                Page::Home => Place::Home,
+                Page::Bin => Place::Bin,
+                Page::Network => Place::Network,
+                Page::Folder => Place::Folder(self.tab.cwd.clone()),
+            };
             self.tab.history.truncate(self.tab.hist_idx + 1);
-            self.tab.history.push(None);
+            self.tab.history.push(place);
             self.tab.hist_idx = self.tab.history.len() - 1;
         }
-        self.enter_home(ctx);
+        self.enter_page(page, ctx);
     }
 
     // ---- navigation -----------------------------------------------------
@@ -972,7 +1079,7 @@ impl App {
     /// Refresh the folder without disturbing the user: the selection and
     /// scroll position stay, and a rename in progress is left alone.
     fn soft_reload(&mut self, ctx: &egui::Context) {
-        if self.tab.at_home || self.tab.rename.is_some() {
+        if !self.tab.in_folder() || self.tab.rename.is_some() {
             return;
         }
         if self.tab.loading {
@@ -1044,14 +1151,14 @@ impl App {
     }
 
     fn navigate(&mut self, path: PathBuf, ctx: &egui::Context) {
-        if self.tab.at_home || path != self.tab.cwd {
+        if !self.tab.in_folder() || path != self.tab.cwd {
             self.tab.history.truncate(self.tab.hist_idx + 1);
-            self.tab.history.push(Some(path.clone()));
+            self.tab.history.push(Place::Folder(path.clone()));
             self.tab.hist_idx = self.tab.history.len() - 1;
             self.tab.filter.clear();
             self.remember_dir(path.clone());
         }
-        self.tab.at_home = false;
+        self.tab.page = Page::Folder;
         self.tab.cwd = path;
         self.tab.search = None;
         self.tab.reset_scroll = true;
@@ -1068,9 +1175,8 @@ impl App {
         self.tab.hist_idx = next as usize;
         self.tab.filter.clear();
         match self.tab.history[self.tab.hist_idx].clone() {
-            None => self.enter_home(ctx),
-            Some(path) => {
-                self.tab.at_home = false;
+            Place::Folder(path) => {
+                self.tab.page = Page::Folder;
                 self.tab.cwd = path;
                 self.tab.search = None;
                 self.tab.reset_scroll = true;
@@ -1078,6 +1184,7 @@ impl App {
                 self.tab.expanded.clear();
                 self.load(ctx);
             }
+            place => self.enter_page(place.page(), ctx),
         }
     }
 
@@ -1383,9 +1490,16 @@ impl App {
                 Msg::TrashList(listing) => {
                     if let Some(bin) = &mut self.trash {
                         bin.loading = false;
-                        bin.selected.clear();
                         match listing {
-                            Ok(items) => bin.items = items,
+                            Ok(items) => {
+                                // What was picked and is still there stays picked.
+                                let TrashBin { items: kept, selected, anchor, .. } = bin;
+                                *kept = items;
+                                let ids: HashSet<&std::ffi::OsString> = kept.iter().map(|b| &b.item.id).collect();
+                                selected.retain(|id| ids.contains(id));
+                                *anchor = None;
+                                pages::sort_bin(bin);
+                            }
                             Err(e) => self.status = format!("Could not read the Recycle Bin: {e}"),
                         }
                     }
@@ -1453,7 +1567,7 @@ impl App {
                 },
                 Msg::Clipboard(tab_id, sources, cut) => {
                     if let Some(right) = self.side_of_tab(tab_id)
-                        && let Some(dest_dir) = self.pane_mut(right).location()
+                        && let Some(dest_dir) = self.pane_mut(right).folder()
                     {
                         self.start_paste(PasteRequest::new(sources, dest_dir, cut), ctx);
                     }
@@ -1633,8 +1747,7 @@ impl eframe::App for App {
             }
             ui.painter().vline(middle, full.y_range(), ui.visuals().widgets.noninteractive.bg_stroke);
         });
-        self.trash_window(&ctx, &mut actions[focused]);
-        self.network_window(&ctx, &mut actions[focused]);
+        self.bin_confirm_dialog(&ctx, &mut actions[focused]);
         self.drop_highlight(&ctx);
 
         // Actions change state after this frame was drawn, so draw another one

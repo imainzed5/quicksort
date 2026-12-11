@@ -48,6 +48,17 @@ pub struct Entry {
     pub depth: u8,
 }
 
+/// One thing in the Recycle Bin, with what the bin page shows about it.
+pub struct BinItem {
+    pub item: trash::TrashItem,
+    pub is_dir: bool,
+    /// Bytes for a file; for a folder, how many items are directly inside.
+    pub size: Option<u64>,
+    /// When it was deleted, as the list shows it.
+    pub deleted_text: String,
+    pub icon_key: String,
+}
+
 pub enum Msg {
     /// Part of a folder listing, tagged with the load it belongs to.
     Batch(u64, Vec<Entry>),
@@ -81,7 +92,7 @@ pub enum Msg {
     /// Something outside the app may have changed the current folder.
     Refresh,
     /// Contents of the Recycle Bin (or why it could not be read).
-    TrashList(Result<Vec<trash::TrashItem>, String>),
+    TrashList(Result<Vec<BinItem>, String>),
     /// Computers on the network, or (with a server name) its shared folders.
     Network(Option<String>, Vec<String>),
     /// Text for the status bar; nothing changed on disk.
@@ -904,13 +915,36 @@ pub fn spawn_terminal(dir: PathBuf, tx: Sender<Msg>, ctx: egui::Context) {
 
 pub fn spawn_trash_list(tx: Sender<Msg>, ctx: egui::Context) {
     thread::spawn(move || {
-        let listing = trash::os_limited::list().map_err(|e| e.to_string()).map(|mut items| {
-            items.sort_by_key(|item| std::cmp::Reverse(item.time_deleted)); // newest first
-            items
-        });
-        let _ = tx.send(Msg::TrashList(listing));
+        let _ = tx.send(Msg::TrashList(trash_listing()));
         ctx.request_repaint();
     });
+}
+
+/// What is in the Recycle Bin, with each item's kind and size.
+fn trash_listing() -> Result<Vec<BinItem>, String> {
+    let items = trash::os_limited::list().map_err(|e| e.to_string())?;
+    Ok(items
+        .into_iter()
+        .map(|item| {
+            // The item's own copy in the bin says what it is. (Windows'
+            // view of the bin counts a .zip as a folder.)
+            let (is_dir, size) = match fs::metadata(Path::new(&item.id)) {
+                Ok(md) if md.is_dir() => (true, fs::read_dir(Path::new(&item.id)).ok().map(|dir| dir.count() as u64)),
+                Ok(md) => (false, Some(md.len())),
+                Err(_) => match trash::os_limited::metadata(&item).map(|m| m.size) {
+                    Ok(trash::TrashItemSize::Bytes(bytes)) => (false, Some(bytes)),
+                    Ok(trash::TrashItemSize::Entries(n)) => (true, Some(n as u64)),
+                    Err(_) => (false, None),
+                },
+            };
+            let deleted = UNIX_EPOCH + Duration::from_secs(item.time_deleted.max(0) as u64);
+            let name = item.name.to_string_lossy();
+            let ext = Path::new(name.as_ref()).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            // The item's own file in the bin is where its icon comes from.
+            let icon_key = crate::icons::icon_key(is_dir, &ext, Path::new(&item.id));
+            BinItem { is_dir, size, deleted_text: util::friendly_time(Some(deleted)), icon_key, item }
+        })
+        .collect())
 }
 
 /// Put Recycle Bin items back where they came from, or (`purge`) delete them
@@ -926,7 +960,7 @@ pub fn spawn_trash_action(items: Vec<trash::TrashItem>, purge: bool, tx: Sender<
             (Err(e), false) => format!("Could not restore: {e}"),
         };
         let _ = tx.send(Msg::OpDone(text));
-        let _ = tx.send(Msg::TrashList(trash::os_limited::list().map_err(|e| e.to_string())));
+        let _ = tx.send(Msg::TrashList(trash_listing()));
         ctx.request_repaint();
     });
 }

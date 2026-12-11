@@ -244,6 +244,76 @@ pub fn text_right(painter: &egui::Painter, x: f32, y: f32, text: &str, font: Fon
     painter.galley(pos, galley, color);
 }
 
+/// What a push button is for, which sets its colour.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tone {
+    Plain,
+    /// An answer that loses something for good: filled red.
+    Danger,
+}
+
+/// The red of a button that deletes for good (Windows' own error red).
+const DANGER_FILL: Color32 = Color32::from_rgb(0xc4, 0x2b, 0x1c);
+
+const BUTTON_H: f32 = 28.0;
+
+fn button_font() -> FontId {
+    body(13.0)
+}
+
+/// How wide a push button with this label is.
+pub fn push_button_width(painter: &egui::Painter, label: &str) -> f32 {
+    let text = painter.layout_no_wrap(label.to_owned(), button_font(), Color32::WHITE).size().x;
+    (text + 28.0).max(80.0)
+}
+
+/// A rounded push button drawn in `rect`. A disabled one is greyed out and
+/// can't be clicked.
+pub fn push_button(ui: &mut egui::Ui, rect: egui::Rect, id: egui::Id, label: &str, tone: Tone, enabled: bool) -> egui::Response {
+    let p = Palette::of(ui);
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let resp = ui.interact(rect, id, sense);
+    let (fill, text) = match tone {
+        Tone::Plain => (if p.dark { hex(0x48484c) } else { Color32::WHITE }, p.fg),
+        Tone::Danger => (DANGER_FILL, Color32::WHITE),
+    };
+    let fill = if !enabled {
+        p.seg
+    } else if resp.is_pointer_button_down_on() {
+        mix(fill, Color32::BLACK, 0.12)
+    } else if resp.hovered() {
+        mix(fill, if tone == Tone::Plain && !p.dark { Color32::BLACK } else { Color32::WHITE }, 0.06)
+    } else {
+        fill
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 7.0, fill);
+    if tone == Tone::Plain && enabled {
+        painter.rect_stroke(rect, 7.0, Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+    }
+    let text = if enabled { text } else { p.muted.gamma_multiply(0.8) };
+    text_center(painter, rect.center().x, rect.center().y, label, button_font(), text, rect.width() - 12.0);
+    if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
+}
+
+/// A row of push buttons on the right of the space left in `ui`, in the
+/// order given (left to right): (label, tone, enabled). Returns the one
+/// clicked.
+pub fn button_row(ui: &mut egui::Ui, buttons: &[(&str, Tone, bool)]) -> Option<usize> {
+    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), BUTTON_H), egui::Sense::hover());
+    let mut right = row.max.x;
+    let mut clicked = None;
+    for (n, (label, tone, enabled)) in buttons.iter().enumerate().rev() {
+        let width = push_button_width(ui.painter(), label);
+        let rect = egui::Rect::from_min_max(egui::pos2(right - width, row.min.y), egui::pos2(right, row.max.y));
+        right = rect.min.x - 8.0;
+        if push_button(ui, rect, ui.id().with(("button_row", n)), label, *tone, *enabled).clicked() {
+            clicked = Some(n);
+        }
+    }
+    clicked
+}
+
 /// Paint one icon glyph centred on `center`.
 pub fn paint_icon(painter: &egui::Painter, center: egui::Pos2, glyph: &str, size: f32, color: Color32) {
     painter.text(center, egui::Align2::CENTER_CENTER, glyph, icon_font(size), color);

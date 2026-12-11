@@ -16,10 +16,10 @@ use crate::{
 };
 
 /// Space on the left and right of the page.
-const MARGIN: f32 = 28.0;
+pub(crate) const MARGIN: f32 = 28.0;
 
 /// A section title. The first one sits a little closer to the top.
-fn heading(ui: &mut egui::Ui, p: &Palette, title: &str, first: bool) {
+pub(crate) fn heading(ui: &mut egui::Ui, p: &Palette, title: &str, first: bool) {
     ui.add_space(if first { 22.0 } else { 26.0 });
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
     theme::text_left(ui.painter(), rect.min.x, rect.center().y, title, theme::semibold(15.0), p.fg, rect.width());
@@ -27,7 +27,7 @@ fn heading(ui: &mut egui::Ui, p: &Palette, title: &str, first: bool) {
 }
 
 /// A quiet line of text where a section has nothing to show yet.
-fn empty_note(ui: &mut egui::Ui, p: &Palette, text: &str) {
+pub(crate) fn empty_note(ui: &mut egui::Ui, p: &Palette, text: &str) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
     theme::text_left(ui.painter(), rect.min.x, rect.center().y, text, theme::body(12.0), p.muted, rect.width());
 }
@@ -40,10 +40,25 @@ fn columns(width: f32, least: f32, gap: f32, most: usize) -> (usize, f32) {
 }
 
 /// Lay out `count` cells of height `height` in rows of equal columns and
-/// call `cell` with each one's index and rectangle.
-fn grid(ui: &mut egui::Ui, count: usize, least: f32, gap: f32, height: f32, mut cell: impl FnMut(&mut egui::Ui, usize, Rect)) {
+/// call `cell` with each one's index and rectangle. A few cells share out
+/// the whole width.
+fn grid(ui: &mut egui::Ui, count: usize, least: f32, gap: f32, height: f32, cell: impl FnMut(&mut egui::Ui, usize, Rect)) {
+    grid_at_most(ui, count, least, gap, height, count, cell);
+}
+
+/// `grid`, but with at least `most` columns' room for each cell, so a
+/// few cells keep their size instead of spreading across the width.
+pub(crate) fn grid_at_most(
+    ui: &mut egui::Ui,
+    count: usize,
+    least: f32,
+    gap: f32,
+    height: f32,
+    most: usize,
+    mut cell: impl FnMut(&mut egui::Ui, usize, Rect),
+) {
     let width = ui.available_width();
-    let (cols, col_w) = columns(width, least, gap, count);
+    let (cols, col_w) = columns(width, least, gap, most.max(count.min(1)));
     for row in 0..count.div_ceil(cols) {
         if row > 0 {
             ui.add_space(gap);

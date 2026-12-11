@@ -2,6 +2,7 @@
 // shown, the open tabs and the folders pinned to the sidebar. It is a small
 // "key=value" text file in %APPDATA%\QuickSort.
 
+use crate::Place;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -12,8 +13,11 @@ use std::{
     thread,
 };
 
-/// How a tab at the Home page is written in the file ('*' can't be in a path).
+/// How a tab at one of the app's own pages is written in the file ('*'
+/// can't be in a path).
 const HOME_MARK: &str = "*home*";
+const BIN_MARK: &str = "*bin*";
+const NETWORK_MARK: &str = "*network*";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -30,11 +34,11 @@ pub struct Settings {
     pub zoom: f32,
     pub preview: bool,
     pub folder_sizes: bool,
-    /// Open tabs in order; `None` is the Home page.
-    pub tabs: Vec<Option<PathBuf>>,
+    /// Open tabs in order.
+    pub tabs: Vec<Place>,
     pub active_tab: usize,
-    /// The second pane's location, if the window was split.
-    pub second_pane: Option<Option<PathBuf>>,
+    /// The second pane's place, if the window was split.
+    pub second_pane: Option<Place>,
     pub pinned: Vec<PathBuf>,
     /// Use the standard Windows title bar instead of the app's own.
     pub native_frame: bool,
@@ -74,15 +78,22 @@ fn parse_columns(text: &str) -> Option<[f32; 4]> {
     columns.iter().all(|c| c.is_finite() && (0.03..=1.0).contains(c)).then_some(columns)
 }
 
-fn location_text(location: &Option<PathBuf>) -> String {
+fn location_text(location: &Place) -> String {
     match location {
-        Some(path) => path.display().to_string(),
-        None => HOME_MARK.to_owned(),
+        Place::Folder(path) => path.display().to_string(),
+        Place::Home => HOME_MARK.to_owned(),
+        Place::Bin => BIN_MARK.to_owned(),
+        Place::Network => NETWORK_MARK.to_owned(),
     }
 }
 
-fn parse_location(text: &str) -> Option<PathBuf> {
-    (text != HOME_MARK).then(|| PathBuf::from(text))
+fn parse_location(text: &str) -> Place {
+    match text {
+        HOME_MARK => Place::Home,
+        BIN_MARK => Place::Bin,
+        NETWORK_MARK => Place::Network,
+        path => Place::Folder(PathBuf::from(path)),
+    }
 }
 
 impl Settings {
@@ -224,15 +235,21 @@ mod tests {
             zoom: 1.25,
             preview: true,
             folder_sizes: true,
-            tabs: vec![None, Some(PathBuf::from(r"C:\Users\me\My = odd folder")), Some(PathBuf::from(r"\\nas\share"))],
+            tabs: vec![
+                Place::Home,
+                Place::Folder(PathBuf::from(r"C:\Users\me\My = odd folder")),
+                Place::Folder(PathBuf::from(r"\\nas\share")),
+                Place::Bin,
+                Place::Network,
+            ],
             active_tab: 1,
-            second_pane: Some(Some(PathBuf::from(r"D:\"))),
+            second_pane: Some(Place::Folder(PathBuf::from(r"D:\"))),
             pinned: vec![PathBuf::from(r"D:\Work")],
             native_frame: true,
             columns: [0.5, 0.2, 0.125, 0.175],
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
-        let home_pane = Settings { second_pane: Some(None), ..Settings::default() };
+        let home_pane = Settings { second_pane: Some(Place::Home), ..Settings::default() };
         assert_eq!(Settings::parse(&home_pane.to_text()), home_pane);
     }
 

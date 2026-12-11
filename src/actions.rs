@@ -13,7 +13,7 @@ use std::{
 use eframe::egui;
 
 use crate::{
-    App, BatchRename, NetworkView, Rename, SortKey, TrashBin,
+    App, BatchRename, Page, Place, Rename, SortKey,
     fsops::{self, Msg},
     shell,
     transfer::{OnConflict, PasteRequest, Work},
@@ -77,9 +77,18 @@ pub(crate) enum Action {
     DragOut,
     OpenTrash,
     TrashRestore,
-    /// Delete from the Recycle Bin for good; `true` = everything in it.
+    /// Ask before deleting from the Recycle Bin for good; `true` = empty it.
+    TrashAsk(bool),
+    /// Delete from the Recycle Bin for good (asked already); `true` = everything in it.
     TrashPurge(bool),
+    /// Click on row `n` of the Recycle Bin page, in its current order.
+    TrashClick(usize, egui::Modifiers),
+    TrashSelectAll,
+    /// Sort the Recycle Bin by column `n` (again to reverse).
+    TrashSort(usize),
     OpenNetwork,
+    /// Show the folders one computer on the network shares.
+    OpenServer(String),
     /// Files dragged in from another program.
     DropIn(Vec<PathBuf>),
     /// The answer to a name-clash question (`None` = cancel the paste).
@@ -272,7 +281,7 @@ impl App {
                 if let Some(path) = &location {
                     self.remember_dir(path.clone());
                 }
-                self.new_tab(location, ctx);
+                self.new_tab(location.map_or(Place::Home, Place::Folder), ctx);
             }
             Action::BackgroundTab(path) => self.background_tab(path),
             Action::OpenInNewTabs => {
@@ -358,8 +367,13 @@ impl App {
                 }
             }
             Action::Go(path) => {
-                if path.as_os_str().eq_ignore_ascii_case("home") {
-                    self.go_home(ctx);
+                // The pages' names, typed in the address bar, go to them.
+                let typed = path.as_os_str();
+                let page = [("home", Page::Home), ("recycle bin", Page::Bin), ("network", Page::Network)]
+                    .into_iter()
+                    .find(|(name, _)| typed.eq_ignore_ascii_case(name));
+                if let Some((_, page)) = page {
+                    self.go_to_page(page, ctx);
                 } else {
                     // Checking the path can stall on a dead network location,
                     // so a worker does it and reports back as Msg::Resolved.
@@ -367,9 +381,9 @@ impl App {
                     fsops::spawn_resolve(path, self.tab.id, self.tx.clone(), ctx.clone());
                 }
             }
-            Action::GoHome => self.go_home(ctx),
+            Action::GoHome => self.go_to_page(Page::Home, ctx),
             Action::Up => {
-                if self.tab.at_home {
+                if !self.tab.in_folder() {
                     return;
                 }
                 if let Some(parent) = self.tab.cwd.parent() {
@@ -382,15 +396,14 @@ impl App {
             Action::Back => self.step_history(-1, ctx),
             Action::Forward => self.step_history(1, ctx),
             Action::Refresh => {
-                if self.tab.at_home {
-                    self.enter_home(ctx);
-                } else {
-                    self.load(ctx);
+                if self.tab.page == Page::Network {
+                    self.network = None; // Look for computers again.
                 }
+                self.enter_page(self.tab.page, ctx);
             }
             Action::Search => {
                 let query = self.tab.filter.trim().to_owned();
-                if !self.tab.at_home && !query.is_empty() {
+                if self.tab.in_folder() && !query.is_empty() {
                     self.tab.search = Some(query);
                     self.tab.reset_scroll = true;
                     self.load(ctx);
@@ -439,7 +452,7 @@ impl App {
                 fsops::spawn_reveal(target, self.tab.cwd.clone(), self.tx.clone(), ctx.clone());
             }
             Action::Terminal => {
-                if self.tab.at_home {
+                if !self.tab.in_folder() {
                     return;
                 }
                 let folder = self.single_selection().filter(|e| e.is_dir).map(|e| e.path.clone());
@@ -489,52 +502,74 @@ impl App {
                     (true, Some(folder)) => (folder, !win::ctrl_down()),
                     // Our own files dropped on the other pane: the same, into
                     // the folder it shows.
-                    (true, None) if !self.tab.at_home && from_tab != Some(self.tab.id) => {
+                    (true, None) if self.tab.in_folder() && from_tab != Some(self.tab.id) => {
                         (self.tab.cwd.clone(), !win::ctrl_down())
                     }
                     // Our own files dropped back where they came from: nothing to do.
                     (true, None) => return,
                     (false, Some(folder)) => (folder, false),
-                    (false, None) if !self.tab.at_home => (self.tab.cwd.clone(), false),
+                    (false, None) if self.tab.in_folder() => (self.tab.cwd.clone(), false),
                     (false, None) => return,
                 };
                 self.start_paste(PasteRequest::new(paths, dest_dir, cut), ctx);
             }
 
             // ---- Recycle Bin and network windows --------------------------
-            Action::OpenTrash => {
-                let bin = self.trash.get_or_insert_with(|| TrashBin {
-                    items: Vec::new(),
-                    selected: HashSet::new(),
-                    loading: true,
-                    confirm: None,
-                });
-                bin.loading = true;
-                fsops::spawn_trash_list(self.tx.clone(), ctx.clone());
+            Action::OpenTrash => self.go_to_page(Page::Bin, ctx),
+            Action::TrashAsk(everything) => {
+                if let Some(bin) = &mut self.trash
+                    && (if everything { !bin.items.is_empty() } else { !bin.selected.is_empty() })
+                {
+                    bin.confirm = Some(everything);
+                }
             }
             Action::TrashRestore | Action::TrashPurge(_) => {
                 let Some(bin) = &mut self.trash else { return };
+                bin.confirm = None;
                 let everything = matches!(action, Action::TrashPurge(true));
                 let purge = matches!(action, Action::TrashPurge(_));
                 let items: Vec<trash::TrashItem> = bin
                     .items
                     .iter()
-                    .enumerate()
-                    .filter(|(i, _)| everything || bin.selected.contains(i))
-                    .map(|(_, item)| item.clone())
+                    .filter(|b| everything || bin.selected.contains(&b.item.id))
+                    .map(|b| b.item.clone())
                     .collect();
                 if items.is_empty() {
                     return;
                 }
                 bin.selected.clear();
+                bin.anchor = None;
                 bin.loading = true;
                 self.busy_ops += 1;
                 fsops::spawn_trash_action(items, purge, self.tx.clone(), ctx.clone());
             }
-            Action::OpenNetwork => {
-                if self.network.is_none() {
-                    self.network = Some(NetworkView { servers: None, open_server: None, shares: None });
-                    fsops::spawn_network_scan(None, self.tx.clone(), ctx.clone());
+            Action::TrashClick(row, mods) => {
+                if let Some(bin) = &mut self.trash {
+                    crate::pages::click_bin_row(bin, row, mods);
+                }
+            }
+            Action::TrashSelectAll => {
+                if let Some(bin) = &mut self.trash {
+                    bin.selected = bin.items.iter().map(|b| b.item.id.clone()).collect();
+                }
+            }
+            Action::TrashSort(column) => {
+                if let Some(bin) = &mut self.trash {
+                    bin.sort = if bin.sort.0 == column { (column, !bin.sort.1) } else { (column, column != 2) };
+                    bin.anchor = None;
+                    crate::pages::sort_bin(bin);
+                }
+            }
+            Action::OpenNetwork => self.go_to_page(Page::Network, ctx),
+            Action::OpenServer(server) => {
+                if let Some(net) = &mut self.network {
+                    if net.open_server.as_deref() == Some(server.as_str()) {
+                        net.open_server = None; // A second click closes it again.
+                        return;
+                    }
+                    net.open_server = Some(server.clone());
+                    net.shares = None;
+                    fsops::spawn_network_scan(Some(server), self.tx.clone(), ctx.clone());
                 }
             }
 
@@ -549,7 +584,7 @@ impl App {
                 fsops::spawn_clipboard_set(paths, matches!(action, Action::Cut), self.tx.clone(), ctx.clone());
             }
             Action::Paste => {
-                if !self.tab.at_home {
+                if self.tab.in_folder() {
                     fsops::spawn_clipboard_get(self.tab.id, self.tx.clone(), ctx.clone());
                 }
             }
@@ -686,7 +721,7 @@ impl App {
             }
             Action::CancelBatchRename => self.batch = None,
             Action::NewFolder | Action::NewFile => {
-                if !self.tab.at_home {
+                if self.tab.in_folder() {
                     let folder = matches!(action, Action::NewFolder);
                     fsops::spawn_create(self.tab.cwd.clone(), folder, self.tab.id, self.tx.clone(), ctx.clone());
                 }

@@ -16,11 +16,11 @@ use crate::{
 
 /// Share of the width for Name, Date Modified, Size and Kind, at the start.
 pub(crate) const DEFAULT_COLUMNS: [f32; 4] = [0.46, 0.24, 0.12, 0.18];
-const ROW_H: f32 = 24.0;
-const HEADER_H: f32 = 26.0;
+pub(crate) const ROW_H: f32 = 24.0;
+pub(crate) const HEADER_H: f32 = 26.0;
 /// How far each level of an opened-up folder is pushed right.
 const INDENT: f32 = 20.0;
-const PAD: f32 = 10.0;
+pub(crate) const PAD: f32 = 10.0;
 
 const KEYS: [SortKey; 4] = [SortKey::Name, SortKey::Modified, SortKey::Size, SortKey::Type];
 const LABELS: [&str; 4] = ["Name", "Date Modified", "Size", "Kind"];
@@ -32,7 +32,7 @@ fn shown_columns(width: f32) -> [bool; 4] {
 }
 
 /// The left and right edge of each column, in on-screen order.
-fn column_edges(left: f32, width: f32, fractions: &[f32; 4], shown: [bool; 4]) -> [(f32, f32); 4] {
+pub(crate) fn column_edges(left: f32, width: f32, fractions: &[f32; 4], shown: [bool; 4]) -> [(f32, f32); 4] {
     let total: f32 = (0..4).filter(|&c| shown[c]).map(|c| fractions[c]).sum();
     let inner = width - 2.0 * PAD;
     let mut x = left + PAD;

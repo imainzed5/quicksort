@@ -11,7 +11,7 @@ use std::{
 use eframe::egui::{self, Rect, Sense, pos2, vec2};
 
 use crate::{
-    App, Rename, SortKey,
+    App, Page, Place, Rename, SortKey,
     actions::Action,
     frame,
     fsops::{self, Entry},
@@ -67,6 +67,16 @@ pub(crate) fn place_glyph(index: usize, name: &str) -> &'static str {
         "Music" => glyph::AUDIO,
         "Videos" => glyph::VIDEO,
         _ => glyph::FOLDER,
+    }
+}
+
+/// The symbol of one of the app's own pages, as the sidebar shows it.
+fn page_glyph(page: Page) -> &'static str {
+    match page {
+        Page::Home => glyph::HOME,
+        Page::Bin => glyph::DELETE,
+        Page::Network => glyph::NETWORK,
+        Page::Folder => glyph::FOLDER,
     }
 }
 
@@ -139,7 +149,7 @@ impl App {
         egui::Popup::menu(&more_resp).show(|ui| self.more_menu(ui, actions));
         right = more.min.x - 8.0;
 
-        if !self.tab.at_home {
+        if self.tab.in_folder() {
             let sort = Rect::from_min_max(pos2(right - 46.0, y - 14.0), pos2(right, y + 14.0));
             holes.push(sort);
             let sort_resp = ui.interact(sort, ui.id().with("sort"), Sense::click()).on_hover_text("Sort by");
@@ -176,12 +186,16 @@ impl App {
         // The title takes what is left; it drags the window like a caption.
         let room = (right - x).max(0.0);
         let painter = ui.painter();
-        if self.tab.at_home {
-            let title = theme::text_left(painter, x, y, "Home", theme::semibold(15.0), p.fg, room);
-            let date = chrono::Local::now().format("%A, %-d %B").to_string();
+        if !self.tab.in_folder() {
+            let name = Place::page_title(self.tab.page);
+            let title = theme::text_left(painter, x, y, name, theme::semibold(15.0), p.fg, room);
+            let detail = match self.tab.page {
+                Page::Home => chrono::Local::now().format("%A, %-d %B").to_string(),
+                _ => self.page_summary(),
+            };
             let left = room - title.width() - 10.0;
             if left > 40.0 {
-                theme::text_left(painter, title.max.x + 10.0, y + 1.0, &date, theme::body(12.0), p.muted, left);
+                theme::text_left(painter, title.max.x + 10.0, y + 1.0, &detail, theme::body(12.0), p.muted, left);
             }
         } else if let Some(query) = &self.tab.search {
             let title = theme::text_left(painter, x, y, &format!("“{query}”"), theme::semibold(15.0), p.fg, room);
@@ -251,7 +265,7 @@ impl App {
         holes.push(rect);
         let p = Palette::of(ui);
         let id = egui::Id::new("filter_box");
-        let enabled = !self.tab.at_home;
+        let enabled = self.tab.in_folder();
         ui.painter().rect_filled(rect, 8.0, p.seg);
         if ui.memory(|m| m.has_focus(id)) {
             let ring = egui::Stroke::new(2.0, p.accent.gamma_multiply(0.7));
@@ -382,7 +396,7 @@ impl App {
                 ui.close();
             }
         };
-        let folder = !self.tab.at_home;
+        let folder = self.tab.in_folder();
         pick(ui, folder, "New folder  (Ctrl+Shift+N)", Action::NewFolder);
         pick(ui, folder, "New text file", Action::NewFile);
         pick(ui, true, "New tab  (Ctrl+T)", Action::NewTab(None));
@@ -614,8 +628,8 @@ impl App {
             *x += 14.0;
         };
 
-        if self.tab.at_home {
-            piece(ui, &mut x, glyph::HOME, "Home", None, 200.0);
+        if !self.tab.in_folder() {
+            piece(ui, &mut x, page_glyph(self.tab.page), Place::page_title(self.tab.page), None, 200.0);
         } else {
             let mut steps: Vec<&Path> = self.tab.cwd.ancestors().collect();
             steps.reverse();
@@ -653,7 +667,7 @@ impl App {
         if background.on_hover_text("Click to type a path (Ctrl+L)").clicked() {
             self.addr_editing = true;
             self.addr_focus = true;
-            self.tab.path_edit = if self.tab.at_home { String::new() } else { self.location_text() };
+            self.tab.path_edit = if self.tab.in_folder() { self.location_text() } else { String::new() };
         }
     }
 
@@ -771,14 +785,14 @@ impl App {
             header.max.x - badge.max.x - 16.0,
         );
 
-        let at_home = self.tab.at_home;
+        let page = self.tab.page;
         let cwd = self.tab.cwd.clone();
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let zones = &mut self.drop_zones;
             // One folder: click goes there, middle-click opens it in a tab.
             let mut place = |ui: &mut egui::Ui, symbol: &str, name: &str, detail: Option<String>, path: &PathBuf, pinned: bool| {
-                let row = side_row(ui, &p, symbol, name, detail.as_deref(), !at_home && *path == cwd)
+                let row = side_row(ui, &p, symbol, name, detail.as_deref(), page == Page::Folder && *path == cwd)
                     .on_hover_text(path.display().to_string());
                 zones.push((row.rect, path.clone()));
                 if row.clicked() {
@@ -800,7 +814,7 @@ impl App {
             };
 
             side_section(ui, &p, "Favorites");
-            let home = side_row(ui, &p, glyph::HOME, "Home", None, at_home);
+            let home = side_row(ui, &p, glyph::HOME, "Home", None, page == Page::Home);
             for (i, (name, path)) in self.places.iter().enumerate() {
                 place(ui, place_glyph(i, name), name, None, path, false);
             }
@@ -815,8 +829,8 @@ impl App {
                 let free = (drive.total > 0).then(|| util::human_size(drive.free));
                 place(ui, drive_glyph(drive.kind), &drive.display_name(), free, &drive.path, false);
             }
-            let network = side_row(ui, &p, glyph::NETWORK, "Network", None, self.network.is_some());
-            let bin = side_row(ui, &p, glyph::DELETE, "Recycle Bin", None, self.trash.is_some());
+            let network = side_row(ui, &p, glyph::NETWORK, "Network", None, page == Page::Network);
+            let bin = side_row(ui, &p, glyph::DELETE, "Recycle Bin", None, page == Page::Bin);
             ui.add_space(12.0);
             for (row, action) in [(home, Action::GoHome), (network, Action::OpenNetwork), (bin, Action::OpenTrash)] {
                 if row.clicked() {
@@ -833,7 +847,7 @@ impl App {
         // Sorting and hidden files are settings for the whole window; a pane
         // catches up with a change the next time it is drawn.
         let stamp = (self.sort.0, self.sort.1, self.show_hidden);
-        if !self.tab.at_home && self.tab.view_stamp != stamp {
+        if self.tab.in_folder() && self.tab.view_stamp != stamp {
             if self.tab.view_stamp.2 != stamp.2 {
                 self.tab.selected.clear();
             }
@@ -855,11 +869,11 @@ impl App {
             let folder = Rect::from_center_size(pos2(bar.min.x + 20.0, y), vec2(16.0, 13.0));
             let tint = if focused { p.accent_fill } else { p.muted };
             theme::tinted_folder(ui.painter(), folder, tint, p.dark, None);
-            let name = if self.tab.at_home { "Home".to_owned() } else { folder_name(&self.tab.cwd) };
+            let name = if self.tab.in_folder() { folder_name(&self.tab.cwd) } else { self.tab.title() };
             let font = if focused { theme::semibold(13.0) } else { theme::body(13.0) };
             let color = if focused { p.fg } else { p.muted };
             let title = theme::text_left(ui.painter(), bar.min.x + 36.0, y, &name, font, color, bar.width() * 0.5);
-            if !self.tab.at_home {
+            if self.tab.in_folder() {
                 let room = bar.max.x - title.max.x - 20.0;
                 let place = self.tab.cwd.parent().map(|p| p.display().to_string()).unwrap_or_default();
                 theme::text_left(ui.painter(), title.max.x + 10.0, y, &place, theme::body(11.5), p.muted, room);
@@ -871,8 +885,12 @@ impl App {
                 ui.weak(note);
             });
         }
-        if self.tab.at_home {
+        if self.tab.page == Page::Home {
             self.dashboard(ui, actions);
+        } else if self.tab.page == Page::Bin {
+            self.bin_page(ui, actions);
+        } else if self.tab.page == Page::Network {
+            self.network_page(ui, actions);
         } else if self.grid_view {
             self.file_grid(ui, actions);
         } else {
@@ -1095,7 +1113,9 @@ impl App {
             .find(|d| self.tab.cwd.starts_with(&d.path))
             .filter(|d| d.total > 0)
             .map(|d| format!(", {} available", util::human_size(d.free)));
-        let summary = if self.tab.at_home {
+        let summary = if matches!(self.tab.page, Page::Bin | Page::Network) {
+            self.page_summary()
+        } else if self.tab.page == Page::Home {
             let full = self.drives.iter().filter(|d| d.used() > 0.9).count();
             match (self.drives.len(), full) {
                 (0, _) => "Looking for drives…".to_owned(),
@@ -1126,7 +1146,7 @@ impl App {
         };
         let resp = ui.interact(bar, ui.id().with("status"), Sense::hover());
         let middle = ui.painter().text(pos2(bar.center().x, y), egui::Align2::CENTER_CENTER, &summary, font.clone(), p.muted);
-        if let Some(t) = self.tab.load_time.filter(|_| !self.tab.at_home) {
+        if let Some(t) = self.tab.load_time.filter(|_| self.tab.in_folder()) {
             resp.on_hover_text(format!("Listed in {:.1} ms", t.as_secs_f64() * 1000.0));
         }
         if self.tab.loading || self.busy_ops > 0 {

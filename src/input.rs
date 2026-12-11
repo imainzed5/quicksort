@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::{App, actions::Action, win};
+use crate::{App, Page, actions::Action, win};
 
 /// Letters typed over the list within this long of each other are one word
 /// to jump to; after a longer pause a new word starts.
@@ -73,7 +73,7 @@ impl App {
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::L)) {
             self.addr_editing = true;
             self.addr_focus = true;
-            self.tab.path_edit = if self.tab.at_home { String::new() } else { self.location_text() };
+            self.tab.path_edit = if self.tab.in_folder() { self.location_text() } else { String::new() };
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
             ctx.memory_mut(|m| m.request_focus(egui::Id::new("filter_box")));
@@ -88,11 +88,37 @@ impl App {
 
         // Everything below would fight with typing in a text field, or with
         // a question that is waiting for an answer.
-        let asking =
-            self.conflict.is_some() || self.confirm_delete.is_some() || self.batch.is_some() || self.report.is_some();
+        let asking = self.conflict.is_some()
+            || self.confirm_delete.is_some()
+            || self.batch.is_some()
+            || self.report.is_some()
+            || self.trash.as_ref().is_some_and(|bin| bin.confirm.is_some());
         if ctx.text_edit_focused() || asking {
             self.typeahead.0.clear();
             return;
+        }
+        // The Recycle Bin page has keys of its own; the other pages need none
+        // of the folder keys below.
+        match self.tab.page {
+            Page::Folder => {}
+            Page::Bin => {
+                ctx.input(|i| {
+                    if i.modifiers.command && i.key_pressed(Key::A) {
+                        actions.push(Action::TrashSelectAll);
+                    }
+                    if i.key_pressed(Key::Delete) {
+                        actions.push(Action::TrashAsk(false));
+                    }
+                    if i.key_pressed(Key::Escape) {
+                        actions.push(Action::TrashClick(usize::MAX, egui::Modifiers::NONE));
+                    }
+                });
+                return;
+            }
+            Page::Home | Page::Network => {
+                self.typeahead.0.clear();
+                return;
+            }
         }
         if paste_pressed {
             actions.push(Action::Paste);
@@ -139,7 +165,7 @@ impl App {
             }
             if !i.modifiers.alt {
                 // In the grid, up and down move a whole row of tiles.
-                let grid = self.grid_view && !self.tab.at_home;
+                let grid = self.grid_view;
                 let row = if grid { self.grid_cols.max(1) as i64 } else { 1 };
                 // Counted, not just noticed: a held key can repeat more than
                 // once between two frames, and every repeat is a step.
@@ -153,7 +179,7 @@ impl App {
                 if grid {
                     arrow(Key::ArrowRight, 1);
                     arrow(Key::ArrowLeft, -1);
-                } else if !self.tab.at_home {
+                } else {
                     if i.key_pressed(Key::ArrowRight) {
                         actions.push(Action::Disclose(true));
                     }
@@ -177,7 +203,7 @@ impl App {
         });
 
         // Typing over the list jumps to the name that starts with it.
-        if !typed.is_empty() && !self.tab.at_home {
+        if !typed.is_empty() {
             if self.typeahead.1.elapsed() > TYPEAHEAD_PAUSE {
                 self.typeahead.0.clear();
             }
