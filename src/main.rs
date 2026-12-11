@@ -556,7 +556,7 @@ impl App {
             sort: (SortKey::ALL[saved.sort_key as usize % 4], saved.sort_asc),
             grid_view: saved.grid_view,
             grid_cols: 1,
-            columns: list::DEFAULT_COLUMNS,
+            columns: saved.columns,
             theme: saved.theme,
             preview: saved.preview,
             folder_sizes: saved.folder_sizes,
@@ -644,6 +644,7 @@ impl App {
             second_pane: self.pane2.as_ref().map(Tab::location),
             pinned: self.pinned.clone(),
             native_frame: self.native_frame,
+            columns: self.columns,
         }
     }
 

@@ -38,6 +38,8 @@ pub struct Settings {
     pub pinned: Vec<PathBuf>,
     /// Use the standard Windows title bar instead of the app's own.
     pub native_frame: bool,
+    /// Share of the list's width for Name, Date Modified, Size and Kind.
+    pub columns: [f32; 4],
 }
 
 impl Default for Settings {
@@ -59,8 +61,17 @@ impl Default for Settings {
             second_pane: None,
             pinned: Vec::new(),
             native_frame: false,
+            columns: crate::list::DEFAULT_COLUMNS,
         }
     }
+}
+
+/// Column shares as "0.460,0.240,0.120,0.180"; anything else, or a share
+/// too small to see, gives the default widths.
+fn parse_columns(text: &str) -> Option<[f32; 4]> {
+    let parts: Vec<f32> = text.split(',').map(|p| p.trim().parse::<f32>()).collect::<Result<_, _>>().ok()?;
+    let columns: [f32; 4] = parts.try_into().ok()?;
+    columns.iter().all(|c| c.is_finite() && (0.03..=1.0).contains(c)).then_some(columns)
 }
 
 fn location_text(location: &Option<PathBuf>) -> String {
@@ -95,6 +106,7 @@ impl Settings {
         line("preview", self.preview.to_string());
         line("folder_sizes", self.folder_sizes.to_string());
         line("native_frame", self.native_frame.to_string());
+        line("columns", self.columns.map(|c| format!("{c:.3}")).join(","));
         for tab in &self.tabs {
             line("tab", location_text(tab));
         }
@@ -128,6 +140,7 @@ impl Settings {
                 "preview" => s.preview = flag,
                 "folder_sizes" => s.folder_sizes = flag,
                 "native_frame" => s.native_frame = flag,
+                "columns" => s.columns = parse_columns(value).unwrap_or(s.columns),
                 "tab" if !value.is_empty() => s.tabs.push(parse_location(value)),
                 "active_tab" => s.active_tab = value.parse().unwrap_or(0),
                 "second_pane" if !value.is_empty() => s.second_pane = Some(parse_location(value)),
@@ -216,6 +229,7 @@ mod tests {
             second_pane: Some(Some(PathBuf::from(r"D:\"))),
             pinned: vec![PathBuf::from(r"D:\Work")],
             native_frame: true,
+            columns: [0.5, 0.2, 0.125, 0.175],
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
         let home_pane = Settings { second_pane: Some(None), ..Settings::default() };
@@ -228,6 +242,9 @@ mod tests {
         assert_eq!((s.width, s.height), (1100.0, 300.0));
         assert_eq!((s.zoom, s.sort_key, s.theme, s.active_tab), (3.0, 3, 2, 0));
         assert_eq!(Settings::parse(""), Settings::default());
+        for bad in ["columns=0.5,0.2", "columns=a,b,c,d", "columns=0.5,0.2,0.0,0.3", "columns=NaN,0.2,0.2,0.2"] {
+            assert_eq!(Settings::parse(bad).columns, crate::list::DEFAULT_COLUMNS, "{bad}");
+        }
     }
 
     #[test]
