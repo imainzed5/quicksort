@@ -163,7 +163,8 @@ impl App {
                 egui::Spinner::new().size(18.0).color(p.muted).paint_at(ui, Rect::from_center_size(c, vec2(18.0, 18.0)));
             }
             bg.context_menu(|ui| {
-                if ui.button("Refresh  (F5)").clicked() {
+                theme::menu_look(ui);
+                if theme::menu_item(ui, "Refresh  (F5)", true) {
                     actions.push(Action::Refresh);
                     ui.close();
                 }
@@ -192,11 +193,12 @@ impl App {
                 actions.push(Action::TrashClick(usize::MAX, egui::Modifiers::NONE));
             }
             background.context_menu(|ui| {
-                if ui.add_enabled(idle, egui::Button::new("Empty Recycle Bin…")).clicked() {
+                theme::menu_look(ui);
+                if theme::menu_item(ui, "Empty Recycle Bin…", idle) {
                     actions.push(Action::TrashAsk(true));
                     ui.close();
                 }
-                if ui.button("Refresh  (F5)").clicked() {
+                if theme::menu_item(ui, "Refresh  (F5)", true) {
                     actions.push(Action::Refresh);
                     ui.close();
                 }
@@ -264,11 +266,12 @@ impl App {
                     actions.push(Action::TrashClick(pos, egui::Modifiers::NONE));
                 }
                 resp.context_menu(|ui| {
-                    if ui.add_enabled(idle, egui::Button::new("Put Back")).clicked() {
+                    theme::menu_look(ui);
+                    if theme::menu_item(ui, "Put Back", idle) {
                         actions.push(Action::TrashRestore);
                         ui.close();
                     }
-                    if ui.add_enabled(idle, egui::Button::new("Delete Forever…")).clicked() {
+                    if theme::menu_item(ui, "Delete Forever…  (Del)", idle) {
                         actions.push(Action::TrashAsk(false));
                         ui.close();
                     }

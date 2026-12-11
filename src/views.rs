@@ -369,6 +369,7 @@ impl App {
     }
 
     fn sort_menu(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        theme::menu_look(ui);
         let (key, asc) = self.sort;
         for (label, option) in
             [("Name", SortKey::Name), ("Date Modified", SortKey::Modified), ("Size", SortKey::Size), ("Kind", SortKey::Type)]
@@ -390,8 +391,9 @@ impl App {
     }
 
     fn more_menu(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        theme::menu_look(ui);
         let mut pick = |ui: &mut egui::Ui, enabled: bool, label: &str, action: Action| {
-            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+            if theme::menu_item(ui, label, enabled) {
                 actions.push(action);
                 ui.close();
             }
@@ -524,8 +526,9 @@ impl App {
                 dragged = Some((i, at));
             }
             resp.context_menu(|ui| {
+                theme::menu_look(ui);
                 let mut pick = |ui: &mut egui::Ui, on: bool, text: &str, action: Action| {
-                    if ui.add_enabled(on, egui::Button::new(text)).clicked() {
+                    if theme::menu_item(ui, text, on) {
                         actions.push(action);
                         ui.close();
                     }
@@ -802,11 +805,12 @@ impl App {
                     actions.push(Action::BackgroundTab(path.clone()));
                 }
                 row.context_menu(|ui| {
-                    if ui.button("Open in new tab").clicked() {
+                    theme::menu_look(ui);
+                    if theme::menu_item(ui, "Open in new tab", true) {
                         actions.push(Action::NewTab(Some(path.clone())));
                         ui.close();
                     }
-                    if pinned && ui.button("Unpin").clicked() {
+                    if pinned && theme::menu_item(ui, "Unpin", true) {
                         actions.push(Action::Unpin(path.clone()));
                         ui.close();
                     }
@@ -1057,8 +1061,9 @@ impl App {
                     2 if resp.clicked() => actions.push(Action::Compress),
                     3 => {
                         egui::Popup::menu(&resp).show(|ui| {
+                            theme::menu_look(ui);
                             let mut pick = |ui: &mut egui::Ui, label: &str, action: Action| {
-                                if ui.button(label).clicked() {
+                                if theme::menu_item(ui, label, true) {
                                     actions.push(action);
                                     ui.close();
                                 }
@@ -1237,13 +1242,14 @@ pub(crate) fn entry_interactions(
         actions.push(Action::DragOut);
     }
     resp.context_menu(|ui| {
+        theme::menu_look(ui);
         let mut pick = |ui: &mut egui::Ui, label: &str, action: Action| {
-            if ui.button(label).clicked() {
+            if theme::menu_item(ui, label, true) {
                 actions.push(action);
                 ui.close();
             }
         };
-        pick(ui, "Open", Action::OpenSelected);
+        pick(ui, "Open  (Enter)", Action::OpenSelected);
         if e.is_dir {
             pick(ui, "Open in new tab", Action::OpenInNewTabs);
             pick(ui, "Open terminal here", Action::Terminal);
@@ -1256,10 +1262,10 @@ pub(crate) fn entry_interactions(
             pick(ui, "Open with…", Action::OpenWith);
         }
         ui.separator();
-        pick(ui, "Cut", Action::Cut);
-        pick(ui, "Copy", Action::Copy);
+        pick(ui, "Cut  (Ctrl+X)", Action::Cut);
+        pick(ui, "Copy  (Ctrl+C)", Action::Copy);
         if menu.has_clipboard {
-            pick(ui, "Paste here", Action::Paste);
+            pick(ui, "Paste here  (Ctrl+V)", Action::Paste);
         }
         if menu.dual {
             pick(ui, "Copy to other pane", Action::ToOtherPane(false));
@@ -1267,7 +1273,7 @@ pub(crate) fn entry_interactions(
         }
         ui.separator();
         pick(ui, "Rename  (F2)", Action::StartRename);
-        pick(ui, "Delete (Recycle Bin)", Action::Delete);
+        pick(ui, "Move to Recycle Bin  (Del)", Action::Delete);
         pick(ui, "Delete permanently…  (Shift+Del)", Action::DeleteForever);
         ui.separator();
         pick(ui, "Compress to .zip", Action::Compress);
@@ -1291,8 +1297,9 @@ pub(crate) fn background_interactions(bg: &egui::Response, menu: &MenuInfo, acti
         actions.push(Action::ClearSelection);
     }
     bg.context_menu(|ui| {
+        theme::menu_look(ui);
         let mut pick = |ui: &mut egui::Ui, label: &str, action: Action| {
-            if ui.button(label).clicked() {
+            if theme::menu_item(ui, label, true) {
                 actions.push(action);
                 ui.close();
             }
@@ -1300,10 +1307,10 @@ pub(crate) fn background_interactions(bg: &egui::Response, menu: &MenuInfo, acti
         pick(ui, "New folder  (Ctrl+Shift+N)", Action::NewFolder);
         pick(ui, "New text file", Action::NewFile);
         if menu.has_clipboard {
-            pick(ui, "Paste", Action::Paste);
+            pick(ui, "Paste  (Ctrl+V)", Action::Paste);
         }
         ui.separator();
-        pick(ui, "Refresh", Action::Refresh);
+        pick(ui, "Refresh  (F5)", Action::Refresh);
         pick(ui, "Copy folder path", Action::CopyPath);
         pick(ui, "Open terminal here", Action::Terminal);
         if menu.pinned.iter().any(|p| p == menu.cwd) {

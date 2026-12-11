@@ -59,33 +59,48 @@ impl App {
     /// one answer for all of them, or a different one for some.
     pub(crate) fn conflict_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         let Some(conflict) = &mut self.conflict else { return };
-        egui::Window::new("Some names already exist")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(ctx, |ui| {
-                let count = conflict.clashes.len();
-                ui.label(format!(
-                    "{count} of the {} item(s) you are {} already exist{} in:",
-                    conflict.request.sources.len(),
-                    if conflict.request.cut { "moving" } else { "copying" },
-                    if count == 1 { "s" } else { "" },
-                ));
-                ui.weak(conflict.request.dest_dir.display().to_string());
-                ui.add_space(6.0);
-
+        let count = conflict.clashes.len();
+        let title = if count == 1 {
+            "An item with this name is already there".to_owned()
+        } else {
+            format!("{} names are already there", util::grouped(count as u64))
+        };
+        let folder = conflict.request.dest_dir.display().to_string();
+        let verb = if conflict.request.cut { "moving" } else { "copying" };
+        let text = format!("Some of what you are {verb} has the same name as what is in {}.", util::shorten(&folder, 60));
+        let own = conflict.choices.iter().filter(|c| c.is_some()).count();
+        let sheet = Sheet {
+            id: "conflict",
+            symbol: glyph::COPY,
+            danger: false,
+            title: &title,
+            text: &text,
+            width: 470.0,
+            buttons: &[
+                ("Cancel", Tone::Plain, true),
+                ("Skip These", Tone::Plain, true),
+                ("Replace", Tone::Plain, true),
+                ("Keep Both", Tone::Primary, true),
+            ],
+            enter: Some(3),
+        };
+        let answer = sheet.show(ctx, |ui| {
+            let p = Palette::of(ui);
+            ui.add_space(8.0);
+            egui::Frame::new().fill(well(&p)).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 let row_height = ui.spacing().interact_size.y;
-                egui::ScrollArea::vertical().max_height(220.0).show_rows(ui, row_height, count, |ui, range| {
+                egui::ScrollArea::vertical().max_height(200.0).show_rows(ui, row_height, count, |ui, range| {
                     for n in range {
                         ui.horizontal(|ui| {
                             let choice = &mut conflict.choices[n];
                             let label = |choice: Option<OnConflict>| match choice {
-                                None => "Same as the rest",
+                                None => "Like the rest",
                                 Some(OnConflict::KeepBoth) => "Keep both",
                                 Some(OnConflict::Replace) => "Replace",
                                 Some(_) => "Skip",
                             };
-                            egui::ComboBox::from_id_salt(("clash", n)).width(130.0).selected_text(label(*choice)).show_ui(
+                            egui::ComboBox::from_id_salt(("clash", n)).width(118.0).selected_text(label(*choice)).show_ui(
                                 ui,
                                 |ui| {
                                     let options =
@@ -95,105 +110,103 @@ impl App {
                                     }
                                 },
                             );
-                            ui.label(util::shorten(&conflict.clashes[n], 52));
+                            let name = egui::RichText::new(util::shorten(&conflict.clashes[n], 40)).font(theme::body(12.5));
+                            ui.label(name.color(p.fg));
                         });
                     }
                 });
-                ui.add_space(10.0);
-                let own = conflict.choices.iter().filter(|c| c.is_some()).count();
-                ui.weak(if own == 0 {
-                    "For all of them:".to_owned()
-                } else {
-                    format!("For the other {}:", count - own)
-                });
-                ui.horizontal(|ui| {
-                    let mut choose = |ui: &mut egui::Ui, label: &str, hint: &str, choice| {
-                        if ui.button(label).on_hover_text(hint).clicked() {
-                            actions.push(Action::ResolveConflict(choice));
-                        }
-                    };
-                    choose(ui, "Keep both", "Add the new ones as \"name (2)\"", Some(OnConflict::KeepBoth));
-                    choose(
-                        ui,
-                        "Replace",
-                        "Replace the existing files; folders are merged. An existing file is only \
-                         removed once its replacement has arrived in full.",
-                        Some(OnConflict::Replace),
-                    );
-                    choose(ui, "Skip these", "Copy only the ones that don't clash", Some(OnConflict::Skip));
-                    choose(ui, "Cancel", "Don't paste anything", None);
-                });
             });
+            ui.add_space(6.0);
+            let rest = if own == 0 { "all of them".to_owned() } else { format!("the other {}", count - own) };
+            let note = format!(
+                "The buttons answer for {rest}. Keep Both adds the new ones as \"name (2)\"; Replace swaps the old \
+                 files out (folders are merged), each only once its replacement has fully arrived."
+            );
+            ui.label(egui::RichText::new(note).font(theme::body(12.0)).color(p.muted));
+        });
+        let choice = match answer {
+            Answer::Button(1) => Some(OnConflict::Skip),
+            Answer::Button(2) => Some(OnConflict::Replace),
+            Answer::Button(3) => Some(OnConflict::KeepBoth),
+            Answer::Button(_) | Answer::Dismissed => None,
+            Answer::None => return,
+        };
+        actions.push(Action::ResolveConflict(choice));
     }
 
     /// "Are you sure?" before deleting without the Recycle Bin.
     pub(crate) fn confirm_delete_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         let Some(paths) = &self.confirm_delete else { return };
-        egui::Window::new("Delete permanently?")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    format!("{} item(s) will be deleted for good, not sent to the Recycle Bin.", paths.len()),
-                );
-                ui.label("This cannot be undone.");
-                ui.add_space(6.0);
-                for path in paths.iter().take(6) {
-                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    ui.label(format!("•  {}", util::shorten(&name, 60)));
-                }
-                if paths.len() > 6 {
-                    ui.weak(format!("…and {} more", paths.len() - 6));
-                }
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Delete forever").clicked() {
-                        actions.push(Action::ConfirmDelete(true));
-                    }
-                    // Escape is the safe answer; Enter deliberately does nothing.
-                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        actions.push(Action::ConfirmDelete(false));
-                    }
-                });
-            });
+        let count = paths.len();
+        let title = if count == 1 {
+            "Delete this item permanently?".to_owned()
+        } else {
+            format!("Delete {} items permanently?", util::grouped(count as u64))
+        };
+        let text = if count == 1 {
+            "It won't go to the Recycle Bin, so it can't be put back."
+        } else {
+            "They won't go to the Recycle Bin, so they can't be put back."
+        };
+        let names: Vec<String> =
+            paths.iter().map(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
+        let sheet = Sheet {
+            id: "confirm_delete",
+            symbol: glyph::DELETE,
+            danger: true,
+            title: &title,
+            text,
+            width: 380.0,
+            buttons: &[("Cancel", Tone::Plain, true), ("Delete Permanently", Tone::Danger, true)],
+            // Escape is the safe answer; Enter deliberately does nothing.
+            enter: None,
+        };
+        match sheet.show(ctx, |ui| name_list(ui, &names)) {
+            Answer::Button(1) => actions.push(Action::ConfirmDelete(true)),
+            Answer::Button(_) | Answer::Dismissed => actions.push(Action::ConfirmDelete(false)),
+            Answer::None => {}
+        }
     }
 
     /// Rename several items in one go, with a preview of every new name.
     pub(crate) fn batch_rename_window(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         let Some(batch) = &mut self.batch else { return };
-        let mut open = true;
-        egui::Window::new(format!("Rename {} items", batch.items.len()))
-            .id(egui::Id::new("batch_rename"))
-            .open(&mut open)
-            .collapsible(false)
-            .default_size([520.0, 420.0])
-            .show(ctx, |ui| {
-                egui::Grid::new("batch_rename_fields").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                    ui.label("Find");
-                    ui.add(egui::TextEdit::singleline(&mut batch.find).desired_width(280.0).hint_text("text to look for"));
-                    ui.end_row();
-                    ui.label("Replace with");
-                    ui.add(egui::TextEdit::singleline(&mut batch.replace).desired_width(280.0));
-                    ui.end_row();
-                    ui.label("New name");
-                    ui.add(egui::TextEdit::singleline(&mut batch.pattern).desired_width(280.0)).on_hover_text(
-                        "{name} is the current name (after find and replace).\n{n} is a running number.\n\
-                         Example: Holiday {n}",
-                    );
-                    ui.end_row();
-                    ui.label("Numbers start at");
-                    ui.add(egui::DragValue::new(&mut batch.start).range(0..=999_999));
-                    ui.end_row();
-                });
-                ui.weak("{name} = current name   ·   {n} = running number   ·   extensions are kept");
-                ui.separator();
-
-                let plan = batch.plan();
-                let row_height = ui.text_style_height(&egui::TextStyle::Body);
-                let count = batch.items.len();
-                egui::ScrollArea::vertical().max_height(240.0).auto_shrink(false).show_rows(
+        let ready = batch.plan().is_ok();
+        let title = format!("Rename {} items", util::grouped(batch.items.len() as u64));
+        let sheet = Sheet {
+            id: "batch_rename",
+            symbol: glyph::RENAME,
+            danger: false,
+            title: &title,
+            text: "{name} is the current name and {n} a running number. Extensions are kept.",
+            width: 500.0,
+            buttons: &[("Cancel", Tone::Plain, true), ("Rename", Tone::Primary, ready)],
+            enter: Some(1),
+        };
+        let answer = sheet.show(ctx, |ui| {
+            let p = Palette::of(ui);
+            ui.add_space(10.0);
+            egui::Grid::new("batch_rename_fields").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label("Find");
+                ui.add(egui::TextEdit::singleline(&mut batch.find).desired_width(300.0).hint_text("text to look for"));
+                ui.end_row();
+                ui.label("Replace with");
+                ui.add(egui::TextEdit::singleline(&mut batch.replace).desired_width(300.0));
+                ui.end_row();
+                ui.label("New name");
+                ui.add(egui::TextEdit::singleline(&mut batch.pattern).desired_width(300.0)).on_hover_text("Example: Holiday {n}");
+                ui.end_row();
+                ui.label("Numbers start at");
+                ui.add(egui::DragValue::new(&mut batch.start).range(0..=999_999));
+                ui.end_row();
+            });
+            ui.add_space(8.0);
+            let plan = batch.plan();
+            let count = batch.items.len();
+            egui::Frame::new().fill(well(&p)).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let row_height = ui.text_style_height(&egui::TextStyle::Body) + 3.0;
+                egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show_rows(
                     ui,
                     row_height,
                     count,
@@ -202,33 +215,29 @@ impl App {
                             let new_name = batch.new_name(n);
                             let old_name = &batch.items[n].1;
                             ui.horizontal(|ui| {
-                                ui.weak(util::shorten(old_name, 34));
-                                ui.weak("→");
+                                let quiet = |text: String| egui::RichText::new(text).font(theme::body(12.5)).color(p.muted);
+                                ui.label(quiet(util::shorten(old_name, 30)));
+                                ui.label(quiet("→".to_owned()));
                                 if new_name == *old_name {
-                                    ui.weak("(unchanged)");
+                                    ui.label(quiet("unchanged".to_owned()));
                                 } else {
-                                    ui.label(util::shorten(&new_name, 40));
+                                    let text = egui::RichText::new(util::shorten(&new_name, 34)).font(theme::body(12.5));
+                                    ui.label(text.color(p.fg));
                                 }
                             });
                         }
                     },
                 );
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let ready = plan.is_ok();
-                    if ui.add_enabled(ready, egui::Button::new("Rename")).clicked() {
-                        actions.push(Action::ApplyBatchRename);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        actions.push(Action::CancelBatchRename);
-                    }
-                    if let Err(problem) = plan {
-                        ui.colored_label(ui.visuals().warn_fg_color, problem);
-                    }
-                });
             });
-        if !open {
-            actions.push(Action::CancelBatchRename);
+            if let Err(problem) = plan {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(problem).font(theme::body(12.0)).color(p.warn));
+            }
+        });
+        match answer {
+            Answer::Button(1) => actions.push(Action::ApplyBatchRename),
+            Answer::Button(_) | Answer::Dismissed => actions.push(Action::CancelBatchRename),
+            Answer::None => {}
         }
     }
 
@@ -236,35 +245,45 @@ impl App {
     /// button to try just those items again.
     pub(crate) fn report_window(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         let Some(report) = &self.report else { return };
-        let mut open = true;
-        egui::Window::new(format!("{} item(s) could not be done", report.failures.len()))
-            .id(egui::Id::new("job_report"))
-            .open(&mut open)
-            .collapsible(false)
-            .default_size([560.0, 320.0])
-            .show(ctx, |ui| {
-                ui.weak(&report.title);
-                ui.separator();
-                egui::ScrollArea::vertical().max_height(260.0).auto_shrink(false).show(ui, |ui| {
+        let count = report.failures.len();
+        let title = if count == 1 {
+            "1 item could not be done".to_owned()
+        } else {
+            format!("{} items could not be done", util::grouped(count as u64))
+        };
+        let with_retry = [("Try These Again", Tone::Plain, true), ("Close", Tone::Primary, true)];
+        let close_only = [("Close", Tone::Primary, true)];
+        let buttons: &[(&str, Tone, bool)] = if report.retry.is_some() { &with_retry } else { &close_only };
+        let sheet = Sheet {
+            id: "job_report",
+            symbol: glyph::WARNING,
+            danger: true,
+            title: &title,
+            text: &report.title,
+            width: 520.0,
+            buttons,
+            enter: Some(buttons.len() - 1),
+        };
+        let answer = sheet.show(ctx, |ui| {
+            let p = Palette::of(ui);
+            ui.add_space(8.0);
+            egui::Frame::new().fill(well(&p)).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical().max_height(240.0).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
                     for failure in &report.failures {
-                        ui.label(failure.path.display().to_string());
-                        ui.colored_label(ui.visuals().warn_fg_color, format!("    {}", failure.error));
-                    }
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if report.retry.is_some()
-                        && ui.button("Try these again").on_hover_text("Only the ones listed here").clicked()
-                    {
-                        actions.push(Action::RetryFailed);
-                    }
-                    if ui.button("Close").clicked() {
-                        actions.push(Action::CloseReport);
+                        let path = egui::RichText::new(failure.path.display().to_string()).font(theme::body(12.5));
+                        ui.label(path.color(p.fg));
+                        ui.label(egui::RichText::new(&failure.error).font(theme::body(12.0)).color(p.warn));
+                        ui.add_space(4.0);
                     }
                 });
             });
-        if !open {
-            actions.push(Action::CloseReport);
+        });
+        match answer {
+            Answer::Button(0) if report.retry.is_some() => actions.push(Action::RetryFailed),
+            Answer::Button(_) | Answer::Dismissed => actions.push(Action::CloseReport),
+            Answer::None => {}
         }
     }
 
@@ -416,6 +435,11 @@ impl Sheet<'_> {
     }
 }
 
+/// The background of a box set into a dialog (a list of names and the like).
+fn well(p: &Palette) -> egui::Color32 {
+    if p.dark { p.surf } else { p.card }
+}
+
 /// Up to six names, one a line, and how many more there are.
 fn name_list(ui: &mut egui::Ui, names: &[String]) {
     if names.is_empty() {
@@ -423,7 +447,7 @@ fn name_list(ui: &mut egui::Ui, names: &[String]) {
     }
     let p = Palette::of(ui);
     ui.add_space(6.0);
-    egui::Frame::new().fill(p.card).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+    egui::Frame::new().fill(well(&p)).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 3.0;
         for name in names.iter().take(6) {

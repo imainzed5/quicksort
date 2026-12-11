@@ -58,6 +58,7 @@ pub mod glyph {
     pub const PAUSE: &str = "\u{E769}";
     pub const PLAY: &str = "\u{E768}";
     pub const PERSON: &str = "\u{E77B}";
+    pub const RENAME: &str = "\u{E8AC}";
 }
 
 /// The accent colour as 0xRRGGBB, read from Windows once at start-up.
@@ -248,6 +249,8 @@ pub fn text_right(painter: &egui::Painter, x: f32, y: f32, text: &str, font: Fon
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tone {
     Plain,
+    /// The usual answer: filled with the accent.
+    Primary,
     /// An answer that loses something for good: filled red.
     Danger,
 }
@@ -275,6 +278,7 @@ pub fn push_button(ui: &mut egui::Ui, rect: egui::Rect, id: egui::Id, label: &st
     let resp = ui.interact(rect, id, sense);
     let (fill, text) = match tone {
         Tone::Plain => (if p.dark { hex(0x48484c) } else { Color32::WHITE }, p.fg),
+        Tone::Primary => (p.accent_fill, p.on_accent),
         Tone::Danger => (DANGER_FILL, Color32::WHITE),
     };
     let fill = if !enabled {
@@ -312,6 +316,40 @@ pub fn button_row(ui: &mut egui::Ui, buttons: &[(&str, Tone, bool)]) -> Option<u
         }
     }
     clicked
+}
+
+/// Make the menu being built look like a Mac menu: roomy rows that light
+/// up in the accent colour under the mouse. Call first thing in a menu.
+pub fn menu_look(ui: &mut egui::Ui) {
+    let p = Palette::of(ui);
+    let style = ui.style_mut();
+    style.spacing.button_padding = egui::vec2(10.0, 3.0);
+    style.spacing.item_spacing.y = 1.0;
+    style.spacing.interact_size.y = 24.0;
+    let w = &mut style.visuals.widgets;
+    for state in [&mut w.hovered, &mut w.active] {
+        state.weak_bg_fill = p.accent_fill;
+        state.bg_fill = p.accent_fill;
+        state.fg_stroke = Stroke::new(1.0, p.on_accent);
+        state.bg_stroke = Stroke::NONE;
+        state.corner_radius = CornerRadius::same(5);
+        state.expansion = 0.0;
+    }
+    w.inactive.corner_radius = CornerRadius::same(5);
+}
+
+/// One entry of a menu. A shortcut written after two spaces in brackets,
+/// as in "Rename  (F2)", goes on the right, greyed.
+pub fn menu_item(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
+    let (label, shortcut) = match text.split_once("  (") {
+        Some((label, rest)) if rest.ends_with(')') => (label, &rest[..rest.len() - 1]),
+        _ => (text, ""),
+    };
+    let mut button = egui::Button::new(label);
+    if !shortcut.is_empty() {
+        button = button.shortcut_text(shortcut);
+    }
+    ui.add_enabled(enabled, button).clicked()
 }
 
 /// Paint one icon glyph centred on `center`.
