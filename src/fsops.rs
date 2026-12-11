@@ -240,10 +240,10 @@ fn collect_recent(dir: &Path, depth: u32, budget: &mut usize, out: &mut Vec<Rece
             if depth > 0 && name != "node_modules" && name != "target" {
                 collect_recent(&item.path(), depth - 1, budget, out);
             }
-        } else if let Ok(modified) = md.modified() {
-            if !name.to_lowercase().ends_with(".lnk") {
-                out.push(RecentFile { name, path: item.path(), modified, size: md.len() });
-            }
+        } else if let Ok(modified) = md.modified()
+            && !name.to_lowercase().ends_with(".lnk")
+        {
+            out.push(RecentFile { name, path: item.path(), modified, size: md.len() });
         }
     }
 }
@@ -274,7 +274,7 @@ pub fn spawn_home_scan(
         for root in &recent_roots {
             collect_recent(root, 2, &mut budget, &mut recent);
         }
-        recent.sort_unstable_by(|a, b| b.modified.cmp(&a.modified));
+        recent.sort_unstable_by_key(|r| std::cmp::Reverse(r.modified));
         recent.truncate(14);
         let _ = tx.send(Msg::RecentFiles(recent));
         ctx.request_repaint();
@@ -905,7 +905,7 @@ pub fn spawn_terminal(dir: PathBuf, tx: Sender<Msg>, ctx: egui::Context) {
 pub fn spawn_trash_list(tx: Sender<Msg>, ctx: egui::Context) {
     thread::spawn(move || {
         let listing = trash::os_limited::list().map_err(|e| e.to_string()).map(|mut items| {
-            items.sort_by(|a, b| b.time_deleted.cmp(&a.time_deleted)); // newest first
+            items.sort_by_key(|item| std::cmp::Reverse(item.time_deleted)); // newest first
             items
         });
         let _ = tx.send(Msg::TrashList(listing));
