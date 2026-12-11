@@ -1,9 +1,7 @@
 // The Home page: the usual places as folders with their item counts, how
-// full each drive is, the files changed lately as a gallery of pictures,
-// and the folders opened lately as chips. Its title and the date are in
-// the toolbar, so the page starts straight with Favorites.
-
-use std::time::UNIX_EPOCH;
+// full each drive is, the files changed lately as large icons, and the
+// folders opened lately as chips. Its title and the date are in the
+// toolbar, so the page starts straight with Favorites.
 
 use eframe::egui::{self, Rect, Sense, pos2, vec2};
 
@@ -11,6 +9,7 @@ use crate::{
     App,
     actions::Action,
     icons,
+    shell::Fetch,
     theme::{self, Palette, glyph},
     util,
     views::{drive_glyph, place_glyph},
@@ -179,15 +178,17 @@ impl App {
             if resp.hovered() {
                 ui.painter().rect_filled(tile, 10.0, p.hover);
             }
-            let stamp = file.modified.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-            let key = icons::thumb_key(&file.path, stamp);
-            match icons.get(&key, &file.path, icons::THUMB_PX, false) {
+            // Large file icons, not thumbnails of the contents: asking Windows
+            // for thumbnails loads its whole thumbnail machinery, about 5 MB,
+            // for the page the app opens on. Grid view and the preview pane
+            // still show real thumbnails when they are asked for.
+            let ext = file.path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let key = format!("big-{}", icons::icon_key(false, &ext, &file.path));
+            match icons.get(&key, &file.path, icons::BIG_ICON_PX, Fetch::Icon) {
                 Some(picture) => {
-                    let room = tile.shrink(10.0).size();
-                    let size = picture.size_vec2();
-                    let fit = size * (room.x / size.x).min(room.y / size.y).min(1.0);
-                    let sized = egui::load::SizedTexture::new(picture.id(), fit);
-                    egui::Image::new(sized).paint_at(ui, Rect::from_center_size(tile.center(), fit));
+                    let size = picture.size_vec2().min(vec2(56.0, 56.0));
+                    let sized = egui::load::SizedTexture::new(picture.id(), size);
+                    egui::Image::new(sized).paint_at(ui, Rect::from_center_size(tile.center(), size));
                 }
                 None => theme::page(ui.painter(), Rect::from_center_size(tile.center(), vec2(52.0, 68.0)), p, true),
             }

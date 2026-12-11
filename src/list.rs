@@ -9,6 +9,7 @@ use crate::{
     App, SortKey,
     actions::Action,
     icons,
+    shell::Fetch,
     theme::{self, Palette, glyph},
     views::{MenuInfo, background_interactions, entry_interactions, rename_box},
 };
@@ -147,7 +148,7 @@ impl App {
                     let folder = Rect::from_center_size(icon.center(), vec2(16.0, 13.0));
                     theme::tinted_folder(ui.painter(), folder, p.accent_fill, p.dark, None);
                 } else {
-                    match icons.get(&e.icon_key, &e.path, icons::ICON_PX, true) {
+                    match icons.get(&e.icon_key, &e.path, icons::ICON_PX, Fetch::Icon) {
                         Some(texture) => {
                             let sized = egui::load::SizedTexture::new(texture.id(), [16.0, 16.0]);
                             egui::Image::new(sized).paint_at(ui, icon);
@@ -346,7 +347,7 @@ impl App {
                     let folder = Rect::from_center_size(picture_box.center(), vec2(64.0, 52.0));
                     theme::tinted_folder(ui.painter(), folder, p.accent_fill, p.dark, None);
                 } else {
-                    match icons.get(&e.thumb_key, &e.path, icons::THUMB_PX, false) {
+                    match icons.get(&e.thumb_key, &e.path, icons::THUMB_PX, Fetch::Thumbnail) {
                         Some(picture) => {
                             let size = picture.size_vec2();
                             let fit = size * (PICTURE / size.x.max(size.y)).min(1.0);

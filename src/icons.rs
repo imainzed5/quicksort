@@ -22,12 +22,14 @@ use eframe::egui;
 
 use crate::{
     fsops::Msg,
-    shell::{self, Pixels},
+    shell::{self, Fetch, Pixels},
 };
 
 /// Pixel size requested for list icons (drawn at 16 points; larger keeps
 /// them sharp on high-DPI screens).
 pub const ICON_PX: i32 = 32;
+/// Pixel size requested for the large file icons on the Home page.
+pub const BIG_ICON_PX: i32 = 64;
 /// Pixel size requested for thumbnails in the grid.
 pub const THUMB_PX: i32 = 160;
 /// Pixel size requested for the picture in the preview pane.
@@ -45,7 +47,7 @@ struct Job {
     key: String,
     path: PathBuf,
     size: i32,
-    icon_only: bool,
+    fetch: Fetch,
 }
 
 enum Slot {
@@ -88,7 +90,7 @@ fn spawn_workers(count: usize, tx: &Sender<Msg>, ctx: &egui::Context) -> Queue {
                         }
                     }
                 };
-                let pixels = shell::load_image(&job.path, job.size, job.icon_only);
+                let pixels = shell::load_image(&job.path, job.size, job.fetch);
                 if tx.send(Msg::Image(job.key, pixels)).is_err() {
                     return; // The app has closed.
                 }
@@ -112,7 +114,7 @@ impl IconCache {
     }
 
     /// The picture for `key` if it is ready; otherwise it is requested.
-    pub fn get(&mut self, key: &str, path: &Path, size: i32, icon_only: bool) -> Option<egui::TextureHandle> {
+    pub fn get(&mut self, key: &str, path: &Path, size: i32, fetch: Fetch) -> Option<egui::TextureHandle> {
         match self.slots.get_mut(key) {
             Some(Slot::Ready { texture, used, .. }) => {
                 *used = self.frame;
@@ -125,12 +127,12 @@ impl IconCache {
             Some(Slot::Failed { at }) if at.elapsed() < RETRY_AFTER => return None,
             Some(Slot::Failed { .. }) | None => {}
         }
-        let queue = if icon_only { &self.icon_queue } else { &self.thumb_queue };
+        let queue = if fetch == Fetch::Icon { &self.icon_queue } else { &self.thumb_queue };
         queue
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(Job { key: key.to_owned(), path: path.to_path_buf(), size, icon_only });
+            .push(Job { key: key.to_owned(), path: path.to_path_buf(), size, fetch });
         queue.1.notify_one();
         self.slots.insert(key.to_owned(), Slot::Pending { wanted: self.frame });
         None
@@ -304,19 +306,19 @@ mod tests {
         };
         drop(tx);
         cache.begin_frame(&ctx);
-        assert!(cache.get("icon:.a", Path::new("a.a"), ICON_PX, true).is_none());
-        assert!(cache.get("thumb:b", Path::new("b.png"), THUMB_PX, false).is_none());
+        assert!(cache.get("icon:.a", Path::new("a.a"), ICON_PX, Fetch::Icon).is_none());
+        assert!(cache.get("thumb:b", Path::new("b.png"), THUMB_PX, Fetch::Thumbnail).is_none());
         assert_eq!(cache.queued(), 2);
 
         // The icon's row stays on screen; the thumbnail's row scrolls away.
         for _ in 0..4 {
             cache.begin_frame(&ctx);
-            cache.get("icon:.a", Path::new("a.a"), ICON_PX, true);
+            cache.get("icon:.a", Path::new("a.a"), ICON_PX, Fetch::Icon);
         }
         assert_eq!(cache.queued(), 1, "the scrolled-away request should be gone");
         assert!(!cache.slots.contains_key("thumb:b"));
         // Coming back into view asks for it again.
-        cache.get("thumb:b", Path::new("b.png"), THUMB_PX, false);
+        cache.get("thumb:b", Path::new("b.png"), THUMB_PX, Fetch::Thumbnail);
         assert_eq!(cache.queued(), 2);
     }
 
@@ -325,7 +327,7 @@ mod tests {
         let (mut cache, ctx) = cache();
         cache.arrived("icon:.zzz".to_owned(), None);
         cache.begin_frame(&ctx);
-        assert!(cache.get("icon:.zzz", Path::new("x.zzz"), ICON_PX, true).is_none());
+        assert!(cache.get("icon:.zzz", Path::new("x.zzz"), ICON_PX, Fetch::Icon).is_none());
         assert!(matches!(cache.slots.get("icon:.zzz"), Some(Slot::Failed { .. })));
     }
 }

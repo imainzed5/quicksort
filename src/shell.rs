@@ -290,12 +290,20 @@ pub struct Pixels {
     pub rgba: Vec<u8>,
 }
 
-/// The picture Explorer would show for `path` at `size` pixels: its icon, or
-/// (unless `icon_only`) a thumbnail of its contents when Windows can make one.
-/// Needs COM on the calling thread (`ComInit`). Can be slow; never call it
-/// from the UI thread.
-pub fn load_image(path: &Path, size: i32, icon_only: bool) -> Option<Pixels> {
-    let mut pixels = load_image_once(path, size, icon_only);
+/// Which picture of a file to ask Windows for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fetch {
+    /// Its icon.
+    Icon,
+    /// A thumbnail of its contents where Windows can make one, else its icon.
+    Thumbnail,
+}
+
+/// The picture Explorer would show for `path` at `size` pixels (see
+/// `Fetch`). Needs COM on the calling thread (`ComInit`). Can be slow; never
+/// call it from the UI thread.
+pub fn load_image(path: &Path, size: i32, fetch: Fetch) -> Option<Pixels> {
+    let mut pixels = load_image_once(path, size, fetch);
     // In a program that has only just started, Windows now and then refuses
     // a request while it is still setting its icon machinery up (seen when
     // several threads ask at the same moment). Ask again before giving up
@@ -305,17 +313,17 @@ pub fn load_image(path: &Path, size: i32, icon_only: bool) -> Option<Pixels> {
             break;
         }
         std::thread::sleep(Duration::from_millis(pause));
-        pixels = load_image_once(path, size, icon_only);
+        pixels = load_image_once(path, size, fetch);
     }
     pixels
 }
 
-fn load_image_once(path: &Path, size: i32, icon_only: bool) -> Option<Pixels> {
+fn load_image_once(path: &Path, size: i32, fetch: Fetch) -> Option<Pixels> {
     let wide = crate::win::wide(path);
     // SAFETY: the string outlives the call; the bitmap is deleted before returning.
     unsafe {
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
-        let flags = if icon_only { SIIGBF_ICONONLY } else { SIIGBF_RESIZETOFIT };
+        let flags = if fetch == Fetch::Icon { SIIGBF_ICONONLY } else { SIIGBF_RESIZETOFIT };
         let bitmap = factory.GetImage(SIZE { cx: size, cy: size }, flags).ok()?;
         let pixels = bitmap_pixels(bitmap);
         let _ = DeleteObject(bitmap.into());
@@ -387,7 +395,7 @@ mod tests {
     fn icon_for_a_text_file_has_visible_pixels() {
         let _com = ComInit::new();
         let file = temp_file("note.txt", b"hello");
-        let icon = load_image(&file, 32, true).expect("Windows gave no icon");
+        let icon = load_image(&file, 32, Fetch::Icon).expect("Windows gave no icon");
         assert_eq!(icon.rgba.len(), icon.width * icon.height * 4);
         assert!(icon.rgba.chunks_exact(4).any(|p| p[3] != 0), "icon is fully transparent");
     }
@@ -413,7 +421,7 @@ mod tests {
         }
         let file = temp_file("red.bmp", &bmp);
 
-        let picture = load_image(&file, 64, false).expect("Windows gave no thumbnail");
+        let picture = load_image(&file, 64, Fetch::Thumbnail).expect("Windows gave no thumbnail");
         let middle = (picture.height / 2 * picture.width + picture.width / 2) * 4;
         let p = &picture.rgba[middle..middle + 4];
         assert!(p[0] > 200 && p[1] < 60 && p[2] < 60 && p[3] == 255, "middle pixel is {p:?}, expected red");
@@ -431,7 +439,7 @@ mod tests {
             .map(|path| {
                 std::thread::spawn(move || {
                     let _com = ComInit::new();
-                    (load_image(&path, 32, true).is_some(), path)
+                    (load_image(&path, 32, Fetch::Icon).is_some(), path)
                 })
             })
             .collect();
@@ -444,6 +452,6 @@ mod tests {
     #[test]
     fn missing_file_gives_no_image() {
         let _com = ComInit::new();
-        assert!(load_image(Path::new(r"C:\quicksort-no-such-file.xyz"), 32, true).is_none());
+        assert!(load_image(Path::new(r"C:\quicksort-no-such-file.xyz"), 32, Fetch::Icon).is_none());
     }
 }

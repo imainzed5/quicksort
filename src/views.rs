@@ -929,7 +929,7 @@ impl App {
             // The picture: a thumbnail where Windows can make one, else a
             // folder in the accent or a sheet of paper.
             let side = width.min(220.0);
-            let picture = if is_dir { None } else { self.icons.get(&picture_key, &path, icons::PREVIEW_PX, false) };
+            let picture = if is_dir { None } else { self.icons.get(&picture_key, &path, icons::PREVIEW_PX, crate::shell::Fetch::Thumbnail) };
             match picture {
                 Some(picture) => {
                     let size = picture.size_vec2();
