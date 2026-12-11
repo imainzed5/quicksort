@@ -59,6 +59,7 @@ pub mod glyph {
     pub const PLAY: &str = "\u{E768}";
     pub const PERSON: &str = "\u{E77B}";
     pub const RENAME: &str = "\u{E8AC}";
+    pub const UPDATE: &str = "\u{E777}";
 }
 
 /// The accent colour as 0xRRGGBB, read from Windows once at start-up.

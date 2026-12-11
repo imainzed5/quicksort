@@ -57,6 +57,10 @@ pub struct Settings {
     pub native_frame: bool,
     /// Share of the list's width for Name, Date Modified, Size and Kind.
     pub columns: [f32; 4],
+    /// Look for a new version once a day.
+    pub auto_update: bool,
+    /// When that was last done, in seconds since 1970.
+    pub update_checked: i64,
 }
 
 impl Default for Settings {
@@ -79,6 +83,8 @@ impl Default for Settings {
             pinned: Vec::new(),
             native_frame: false,
             columns: crate::list::DEFAULT_COLUMNS,
+            auto_update: true,
+            update_checked: 0,
         }
     }
 }
@@ -153,6 +159,8 @@ impl Settings {
         line("folder_sizes", self.folder_sizes.to_string());
         line("native_frame", self.native_frame.to_string());
         line("columns", self.columns.map(|c| format!("{c:.3}")).join(","));
+        line("auto_update", self.auto_update.to_string());
+        line("update_checked", self.update_checked.to_string());
         for tab in &self.tabs {
             line("tab", tab_text(tab));
         }
@@ -187,6 +195,8 @@ impl Settings {
                 "folder_sizes" => s.folder_sizes = flag,
                 "native_frame" => s.native_frame = flag,
                 "columns" => s.columns = parse_columns(value).unwrap_or(s.columns),
+                "auto_update" => s.auto_update = flag,
+                "update_checked" => s.update_checked = value.parse().unwrap_or(0),
                 "tab" if !value.is_empty() => s.tabs.push(parse_tab(value)),
                 "active_tab" => s.active_tab = value.parse().unwrap_or(0),
                 "second_pane" if !value.is_empty() => s.second_pane = Some(parse_tab(value)),
@@ -285,6 +295,8 @@ mod tests {
             pinned: vec![PathBuf::from(r"D:\Work")],
             native_frame: true,
             columns: [0.5, 0.2, 0.125, 0.175],
+            auto_update: false,
+            update_checked: 1_797_000_000,
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
         let home_pane = Settings { second_pane: Some((Place::Home, None)), ..Settings::default() };

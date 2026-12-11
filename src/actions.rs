@@ -132,6 +132,10 @@ pub(crate) enum Action {
     ToggleDual,
     /// Work in the other pane.
     SwitchPane,
+    /// Look for a new version now, from the menu.
+    CheckForUpdates,
+    /// Restart into the downloaded version (or open its download page).
+    InstallUpdate,
 }
 
 impl Action {
@@ -151,6 +155,8 @@ impl Action {
                 | Self::CycleTab(_)
                 | Self::ToggleDual
                 | Self::SwitchPane
+                | Self::CheckForUpdates
+                | Self::InstallUpdate
         )
     }
 }
@@ -332,6 +338,8 @@ impl App {
                 self.switch_tab(next, ctx);
             }
             Action::ToggleDual => self.toggle_dual(ctx),
+            Action::CheckForUpdates => self.check_for_updates(true, ctx),
+            Action::InstallUpdate => self.install_update(ctx),
             Action::SwitchPane => {
                 if self.pane2.is_some() {
                     self.focus_right = !self.focus_right;

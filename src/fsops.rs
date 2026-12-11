@@ -102,6 +102,8 @@ pub enum Msg {
     Network(Option<String>, Vec<String>),
     /// Text for the status bar; nothing changed on disk.
     Status(String),
+    /// News from the update check (see `update`).
+    Update(crate::update::Event),
     /// Something finished that Ctrl+Z can take back.
     Undoable(UndoOp),
     /// A rename asked for by this tab worked (where it is now) or did not.

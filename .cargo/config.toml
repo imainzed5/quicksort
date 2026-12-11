@@ -1,0 +1,4 @@
+# Build the C runtime into quicksort.exe, so it runs on a PC that does not
+# have the Visual C++ Redistributable installed: one file is all it needs.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

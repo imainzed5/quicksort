@@ -26,6 +26,7 @@ mod settings;
 mod shell;
 mod theme;
 mod transfer;
+mod update;
 mod util;
 mod views;
 mod watch;
@@ -531,6 +532,11 @@ struct App {
     trash: Option<TrashBin>,
     network: Option<NetworkView>,
     status: String,
+    /// Check for new versions by itself, when it last did, and how that is
+    /// going (see `update`).
+    auto_update: bool,
+    update_checked: i64,
+    update: update::State,
 
     /// The address bar is a text box right now rather than breadcrumbs.
     addr_editing: bool,
@@ -721,6 +727,9 @@ impl App {
             trash: None,
             network: None,
             status: String::new(),
+            auto_update: saved.auto_update,
+            update_checked: saved.update_checked,
+            update: update::State::Idle,
             addr_editing: false,
             addr_focus: false,
             suggest: Suggest::default(),
@@ -753,6 +762,7 @@ impl App {
         if let Some(path) = app.startup_path.clone() {
             fsops::spawn_resolve(path, app.tab.id, app.tx.clone(), ctx.clone());
         }
+        app.start_updates(ctx);
         app
     }
 
@@ -782,6 +792,8 @@ impl App {
             pinned: self.pinned.clone(),
             native_frame: self.native_frame,
             columns: self.columns,
+            auto_update: self.auto_update,
+            update_checked: self.update_checked,
         }
     }
 
@@ -1734,6 +1746,7 @@ impl App {
                     self.files_changed(ctx);
                 }
                 Msg::Status(text) => self.status = text,
+                Msg::Update(event) => self.update_event(event, ctx),
                 Msg::Undoable(op) => self.push_undo(op),
                 Msg::Renamed(tab_id, result) => match result {
                     Ok(path) => {
@@ -1852,6 +1865,7 @@ impl eframe::App for App {
                 && let RawWindowHandle::Win32(window) = handle.as_raw()
             {
                 self.hwnd = window.hwnd.get();
+                win::set_window_icon(self.hwnd);
                 if !self.native_frame {
                     frame::install(self.hwnd, &ctx);
                 }
@@ -1976,6 +1990,7 @@ impl eframe::App for App {
             let caption = &self.caption;
             frame::set_regions(&caption.drag, &caption.holes, caption.max_button, ctx.pixels_per_point());
         }
+        self.keep_up_to_date(&ctx);
         self.keep_settings(&ctx);
     }
 }

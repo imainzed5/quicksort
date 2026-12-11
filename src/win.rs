@@ -32,6 +32,9 @@ unsafe extern "system" {
     fn GetAsyncKeyState(key: i32) -> i16;
     fn GetActiveWindow() -> HANDLE;
     fn GetClipboardSequenceNumber() -> u32;
+    fn LoadImageW(instance: HANDLE, name: *const u16, kind: u32, cx: i32, cy: i32, flags: u32) -> HANDLE;
+    fn SendMessageW(hwnd: HANDLE, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn GetSystemMetrics(index: i32) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -42,6 +45,7 @@ unsafe extern "system" {
     fn GlobalFree(mem: HANDLE) -> HANDLE;
     fn GlobalSize(mem: HANDLE) -> usize;
     fn GetLogicalDrives() -> u32;
+    fn GetModuleHandleW(name: *const u16) -> HANDLE;
     fn GetDiskFreeSpaceExW(dir: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
     fn ReadDirectoryChangesW(
         dir: HANDLE,
@@ -448,9 +452,10 @@ pub fn volume_info(root: &Path) -> (String, DriveKind) {
     (label, kind)
 }
 
+const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
+
 /// The accent colour picked in Windows Settings, as 0xRRGGBB.
 pub fn accent_color() -> Option<u32> {
-    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
     const RRF_RT_REG_DWORD: u32 = 0x10;
     let key = wide(r"Software\Microsoft\Windows\DWM");
     let value = wide("AccentColor");
@@ -469,6 +474,65 @@ pub fn accent_color() -> Option<u32> {
     };
     // Stored as 0xAABBGGRR.
     (status == 0).then_some(((data & 0xff) << 16) | (data & 0xff00) | ((data >> 16) & 0xff))
+}
+
+/// The folder the setup program with this AppId installed into for this
+/// user, as it noted under Settings > Apps.
+pub fn installed_folder(app_id: &str) -> Option<PathBuf> {
+    const RRF_RT_REG_SZ: u32 = 0x2;
+    let key = wide(format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{app_id}_is1"));
+    let value = wide("InstallLocation");
+    let mut buffer = vec![0u16; 1024];
+    for _ in 0..2 {
+        let mut len = (buffer.len() * 2) as u32;
+        // SAFETY: names are NUL-terminated; `len` is the buffer's size in bytes.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER as HANDLE,
+                key.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                null_mut(),
+                buffer.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        const ERROR_MORE_DATA: i32 = 234;
+        match status {
+            0 => {
+                let text = &buffer[..(len as usize / 2).saturating_sub(1)];
+                let text = std::ffi::OsString::from_wide(text);
+                return (!text.is_empty()).then(|| PathBuf::from(text));
+            }
+            ERROR_MORE_DATA => buffer.resize(len as usize / 2 + 1, 0),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Give the window the app's own icon (icon 1 in the executable, see
+/// build.rs), at the sizes Windows uses for the title bar and the taskbar.
+pub fn set_window_icon(hwnd: isize) {
+    const IMAGE_ICON: u32 = 1;
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    const SM_CXICON: i32 = 11;
+    const SM_CXSMICON: i32 = 49;
+    // SAFETY: icon 1 is looked up in this executable by number (the usual
+    // MAKEINTRESOURCE); a missing one gives null, which is skipped. The icons
+    // are kept for the life of the window.
+    unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        for (which, metric) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
+            let size = GetSystemMetrics(metric);
+            let icon = LoadImageW(module, std::ptr::without_provenance(1), IMAGE_ICON, size, size, 0);
+            if !icon.is_null() {
+                SendMessageW(hwnd as HANDLE, WM_SETICON, which, icon as isize);
+            }
+        }
+    }
 }
 
 /// (total bytes, bytes free to this user) for the drive holding `path`.

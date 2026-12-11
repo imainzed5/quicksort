@@ -21,6 +21,7 @@ QuickSort exists because Windows Explorer gets slow and stops responding. Its on
 
 - **A calm, Finder-like look** — a full-height sidebar, a toolbar with the folder name as its title, tabs, and a path bar and status line along the bottom. Segoe UI, Windows' own Fluent icons and your Windows accent colour, in light or dark.
 - **The app's own title bar** — the toolbar doubles as the title bar. Resizing from every edge, Snap Layouts on the maximise button, dragging by empty space and the window menu all still work. "Windows title bar" in the More menu brings back the standard one.
+- **Updates itself** — once a day it looks on GitHub for a new version and downloads it in the background. A **Restart to update** button then appears in the toolbar; after the restart your tabs are back where they were. "Check for updates" in the More menu looks straight away, and the automatic check can be turned off there.
 
 **Getting around**
 
@@ -66,7 +67,14 @@ QuickSort exists because Windows Explorer gets slow and stops responding. Its on
 
 ## Install
 
-There is no installer yet. Build it (see below), then put `quicksort.exe` anywhere you like and pin it to the Start Menu or taskbar. It is a single self-contained executable.
+Download the newest version from the [Releases page](https://github.com/imainzed5/quicksort/releases/latest). Either:
+
+- **`QuickSort-x.y.z-setup.exe`** — installs QuickSort for your user account only, so it doesn't need administrator rights. It adds a Start Menu entry (and a desktop shortcut if you want one), and it can be removed under Settings > Apps.
+- **`QuickSort-x.y.z-portable.zip`** — nothing to install. Unzip it anywhere and run `quicksort.exe`, a single self-contained executable.
+
+Both kinds update themselves (see Features). A portable copy replaces its own `quicksort.exe`, so keep it in a folder you can write to; in one you can't, the update button opens the download page instead.
+
+The releases aren't code-signed yet, so the first time you run the setup program or `quicksort.exe`, Windows SmartScreen may say it "protected your PC". Choose **More info**, then **Run anyway**.
 
 You can also open a folder directly:
 
@@ -74,7 +82,7 @@ You can also open a folder directly:
 quicksort.exe "C:\some\folder"
 ```
 
-Settings (window size, view options, open tabs, pinned folders) are kept in `%APPDATA%\QuickSort`.
+Settings (window size, view options, open tabs, pinned folders) are kept in `%APPDATA%\QuickSort`, and downloaded updates wait in `%LOCALAPPDATA%\QuickSort\updates` until they are installed.
 
 ## Build
 
@@ -91,6 +99,20 @@ Run the unit tests with:
 ```powershell
 cargo test
 ```
+
+### Making a release
+
+Releases are built by GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)). Set the new version in `Cargo.toml`, commit it, then push a tag with the same number:
+
+```powershell
+git tag v0.2.0
+```
+
+```powershell
+git push origin v0.2.0
+```
+
+The workflow tests and builds QuickSort, makes the setup program with [Inno Setup](https://jrsoftware.org/isinfo.php) ([`installer/quicksort.iss`](installer/quicksort.iss)) and the portable zip, and publishes them as a release with `update.txt`, a small file that gives the version and each file's SHA-256. Copies already installed read that file to find the update. Every other push runs the same build without publishing anything: the setup program and the zip are kept with the run on the Actions tab, under Artifacts.
 
 ## Keyboard shortcuts
 
@@ -127,6 +149,7 @@ cargo test
 - **Threading:** workers send results to the UI over a channel and request a repaint. Each listing carries a generation number, so a result for a folder you have already left is dropped.
 - **Drawing only what is needed:** only visible rows are built; column texts are written once when a folder is read; a folder still streaming in is re-sorted a few times a second rather than once per batch; icons and thumbnails live in a cache with a memory budget.
 - **Windows integration:** the clipboard, copy engine, change notifications and network enumeration call Win32 directly; the shell menu, drag and drop, icons and thumbnails go through COM using the [`windows`](https://crates.io/crates/windows) crate.
+- **Updates:** the newest release's `update.txt` is fetched through WinHTTP and the download is checked against its SHA-256 with Windows' own CNG, so there are no networking or crypto libraries. An installed copy runs the new setup program silently. A portable copy renames its running executable aside (Windows allows that), puts the new one in its place, and deletes the old one at the next start.
 - **Look:** fonts come from the Windows font folder (Segoe UI, Segoe Fluent Icons, with egui's own fonts as a fallback), mapped into memory rather than read in, and the accent colour from the registry. Questions are centred cards with the default button in the accent. The title bar is the app's own: a small hook in front of the window's message handler removes the Windows caption but keeps the frame, so resizing and Snap behave as usual.
 
 | File | Purpose |
@@ -149,8 +172,13 @@ cargo test
 | `src/shell.rs` | Shell context menu, Properties, drag-out, icons and thumbnails (COM) |
 | `src/icons.rs` | Icon and thumbnail cache with background loaders |
 | `src/settings.rs` | Saved settings and session |
+| `src/update.rs` | Looking for, downloading and installing new versions |
 | `src/util.rs` | Sizes, dates, kinds of file, natural sorting, name checks |
-| `src/win.rs` | Raw Win32 helpers: clipboard, long paths, drives and their names, change notifications, network, accent colour |
+| `src/win.rs` | Raw Win32 helpers: clipboard, long paths, drives and their names, change notifications, network, accent colour, the window icon |
+| `build.rs` | Puts the icon (`assets/quicksort.ico`) and version details into the executable |
+| `.cargo/config.toml` | Builds the C runtime into the executable, so it runs without the Visual C++ Redistributable |
+| `installer/quicksort.iss` | The setup program (Inno Setup) |
+| `.github/workflows/release.yml` | Builds, tests and publishes a release when a version tag is pushed |
 
 ## Status and known limits
 

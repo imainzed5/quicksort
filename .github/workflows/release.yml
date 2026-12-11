@@ -1,0 +1,97 @@
+name: Build and release
+
+# Every push builds and tests QuickSort and makes the setup program, the
+# portable zip and update.txt. They are kept with the run, under Artifacts.
+#
+# A version tag also publishes them as a GitHub release. update.txt is what
+# copies already out there read to find the new version (see src/update.rs).
+# To publish: set the version in Cargo.toml, commit, then push a tag with the
+# same number, e.g.
+#
+#   git tag v0.2.0
+#   git push origin v0.2.0
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# A newer push to the same branch replaces a build still running; a release
+# always finishes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read the version
+        id: version
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "The tag $env:GITHUB_REF_NAME doesn't match version $version in Cargo.toml"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Set up Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Make the setup program, the zip and update.txt
+        shell: pwsh
+        run: |
+          $v = '${{ steps.version.outputs.version }}'
+          $find = { Get-ChildItem "${env:ProgramFiles}\Inno Setup*\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -First 1 }
+          $iscc = & $find
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y
+            $iscc = & $find
+          }
+          & $iscc.FullName -q "/DAppVersion=$v" installer\quicksort.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+
+          New-Item -ItemType Directory -Force dist, target\portable | Out-Null
+          $setup = "QuickSort-$v-setup.exe"
+          $zip = "QuickSort-$v-portable.zip"
+          Copy-Item "target\installer\$setup" dist\
+          Copy-Item target\release\quicksort.exe target\portable\
+          Copy-Item LICENSE target\portable\LICENSE.txt
+          Compress-Archive -Path target\portable\* -DestinationPath "dist\$zip"
+
+          $sum = { param($name) (Get-FileHash "dist\$name" -Algorithm SHA256).Hash.ToLower() }
+          $lines = "version=$v", "setup=$setup", "setup_sha256=$(& $sum $setup)", "portable=$zip", "portable_sha256=$(& $sum $zip)"
+          ($lines -join "`n") + "`n" | Set-Content -NoNewline -Encoding ascii dist\update.txt
+          Get-Content dist\update.txt
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Keep the files with the run
+        uses: actions/upload-artifact@v7
+        with:
+          name: QuickSort-${{ steps.version.outputs.version }}
+          path: dist/*
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = (Get-ChildItem dist).FullName
+          gh release create $env:GITHUB_REF_NAME @files --verify-tag --generate-notes --title "QuickSort ${{ steps.version.outputs.version }}"
+          if ($LASTEXITCODE -ne 0) { throw "Publishing the release failed" }

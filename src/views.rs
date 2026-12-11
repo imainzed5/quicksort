@@ -17,6 +17,7 @@ use crate::{
     fsops::{self, Entry},
     icons,
     theme::{self, Palette, glyph},
+    update,
     util,
 };
 
@@ -138,6 +139,28 @@ impl App {
             let ring = Rect::from_center_size(pos2(right - 14.0, y), vec2(28.0, 28.0));
             self.transfers_ring(ui, ring, &mut holes);
             right = ring.min.x - 6.0;
+        }
+
+        // A new version is ready: say so where it can be seen.
+        if let Some((text, tip, enabled)) = self.update_button() {
+            let galley = ui.painter().layout_no_wrap(text.to_owned(), theme::semibold(12.0), p.on_accent);
+            let pill = Rect::from_min_max(pos2(right - galley.size().x - 38.0, y - 13.0), pos2(right, y + 13.0));
+            holes.push(pill);
+            let sense = if enabled { Sense::click() } else { Sense::hover() };
+            let resp = ui.interact(pill, ui.id().with("update"), sense).on_hover_text(tip);
+            let fill = match () {
+                _ if !enabled => p.accent_fill.gamma_multiply(0.6),
+                _ if resp.is_pointer_button_down_on() => p.accent_fill.lerp_to_gamma(egui::Color32::BLACK, 0.12),
+                _ if resp.hovered() => p.accent_fill.lerp_to_gamma(egui::Color32::WHITE, 0.12),
+                _ => p.accent_fill,
+            };
+            ui.painter().rect_filled(pill, 13.0, fill);
+            theme::paint_icon(ui.painter(), pos2(pill.min.x + 16.0, y), glyph::UPDATE, 12.0, p.on_accent);
+            ui.painter().galley(pos2(pill.min.x + 28.0, y - galley.size().y / 2.0), galley, p.on_accent);
+            if resp.clicked() {
+                actions.push(Action::InstallUpdate);
+            }
+            right = pill.min.x - 8.0;
         }
 
         let more = Rect::from_center_size(pos2(right - 14.0, y), vec2(28.0, 28.0));
@@ -459,6 +482,29 @@ impl App {
             actions.push(Action::NativeFrame(native));
             ui.close();
         }
+        ui.separator();
+        ui.checkbox(&mut self.auto_update, "Check for updates automatically")
+            .on_hover_text("Once a day, look on GitHub for a new version and download it, ready to install");
+        let (label, enabled, action) = match &self.update {
+            update::State::Idle => ("Check for updates".to_owned(), true, Action::CheckForUpdates),
+            update::State::Busy { downloading: None, .. } => {
+                ("Checking for updates…".to_owned(), false, Action::CheckForUpdates)
+            }
+            update::State::Busy { downloading: Some(v), .. } => {
+                (format!("Downloading QuickSort {v}…"), false, Action::CheckForUpdates)
+            }
+            update::State::Ready(update::Ready { version, how: update::How::Page }) => {
+                (format!("Get QuickSort {version}"), true, Action::InstallUpdate)
+            }
+            update::State::Ready(ready) => (format!("Restart to update to {}", ready.version), true, Action::InstallUpdate),
+            update::State::Restarting(_) => ("Updating…".to_owned(), false, Action::InstallUpdate),
+        };
+        if theme::menu_item(ui, &label, enabled) {
+            actions.push(action);
+            ui.close();
+        }
+        ui.add_space(2.0);
+        ui.label(egui::RichText::new(format!("QuickSort {}", update::VERSION)).size(11.0).color(Palette::of(ui).muted));
     }
 
     // ---- tab strip -------------------------------------------------------
