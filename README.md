@@ -183,7 +183,7 @@ The workflow tests and builds QuickSort, makes the setup program with [Inno Setu
 
 ## Status and known limits
 
-QuickSort is at an early stage (version 0.1.0).
+QuickSort is at an early stage (version 0.1.1).
 
 - Windows only.
 - The copy engine, undo, rename, zip, folder watcher, settings and icon cache are covered by unit tests (`cargo test`). The newer parts of the interface — the app's own title bar, folders opened in place, two panes, tab dragging, batch rename, the per-name clash choices, the pause button, Quick Look and the Recycle Bin and Network pages — have had only light hands-on testing so far.
