@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="back" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#6534E0"/><stop offset="1" stop-color="#4019A6"/></linearGradient>
+    <linearGradient id="front" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#AE90FF"/><stop offset="1" stop-color="#7040EE"/></linearGradient>
+    <radialGradient id="sheen" cx=".22" cy=".05" r=".9"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".6" stop-color="#fff" stop-opacity="0"/></radialGradient>
+    <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#E6DCFF"/></linearGradient>
+    <filter id="shadow" x="-15%" y="-15%" width="130%" height="140%"><feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#1d0a52" flood-opacity=".30"/></filter>
+    <filter id="lift" x="-10%" y="-30%" width="120%" height="160%"><feDropShadow dx="0" dy="-1.5" stdDeviation="2.5" flood-color="#2a0f78" flood-opacity=".35"/></filter>
+  </defs>
+  <g filter="url(#shadow)">
+    <!-- back sheet with its tab -->
+    <path d="M40 40 H92 Q102 40 109 47 L123 61 H216 Q232 61 232 77 V198 Q232 214 216 214 H40 Q24 214 24 198 V56 Q24 40 40 40 Z" fill="url(#back)"/>
+    <!-- a sheet of paper inside -->
+    <rect x="42" y="72" width="172" height="80" rx="9" fill="url(#paper)"/>
+    <!-- front sheet -->
+    <g filter="url(#lift)"><rect x="24" y="90" width="208" height="124" rx="16" fill="url(#front)"/></g>
+    <rect x="24" y="90" width="208" height="124" rx="16" fill="url(#sheen)"/>
+    <rect x="34" y="90" width="188" height="2.5" rx="1.25" fill="#fff" opacity=".45"/>
+  </g>
+  <!-- the sorted list: longest first -->
+  <rect x="52" y="117" width="150" height="19" rx="9.5" fill="#fff"/>
+  <rect x="52" y="145" width="108" height="19" rx="9.5" fill="#fff" opacity=".9"/>
+  <rect x="52" y="173" width="66" height="19" rx="9.5" fill="#fff" opacity=".8"/>
+</svg>

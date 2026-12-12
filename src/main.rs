@@ -58,7 +58,10 @@ fn main() -> eframe::Result {
             .with_inner_size([saved.width, saved.height])
             .with_min_inner_size([600.0, 300.0])
             .with_maximized(saved.maximized)
-            .with_title("QuickSort"),
+            .with_title("QuickSort")
+            // An empty icon keeps eframe from putting its own egui logo on the
+            // window; the app's icon comes from the exe (win::set_window_icon).
+            .with_icon(egui::IconData::default()),
         ..Default::default()
     };
     eframe::run_native("QuickSort", options, Box::new(move |cc| Ok(Box::new(App::new(cc, saved)))))

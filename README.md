@@ -1,4 +1,4 @@
-# QuickSort
+# <img src="assets/icon/quicksort.svg" width="44" height="44" alt="" align="top"> QuickSort
 
 A fast, lightweight file manager for Windows, written in Rust.
 
@@ -176,6 +176,7 @@ The workflow tests and builds QuickSort, makes the setup program with [Inno Setu
 | `src/util.rs` | Sizes, dates, kinds of file, natural sorting, name checks |
 | `src/win.rs` | Raw Win32 helpers: clipboard, long paths, drives and their names, change notifications, network, accent colour, the window icon |
 | `build.rs` | Puts the icon (`assets/quicksort.ico`) and version details into the executable |
+| `assets/icon/` | The icon's drawings (SVG, with the small sizes drawn again pixel by pixel) and `make_ico.py`, which makes `assets/quicksort.ico` from them |
 | `.cargo/config.toml` | Builds the C runtime into the executable, so it runs without the Visual C++ Redistributable |
 | `installer/quicksort.iss` | The setup program (Inno Setup) |
 | `.github/workflows/release.yml` | Builds, tests and publishes a release when a version tag is pushed |
