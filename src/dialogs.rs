@@ -10,7 +10,7 @@ use std::{
 use eframe::egui;
 
 use crate::{
-    App, Job,
+    App, Closing, Job,
     actions::Action,
     theme::{self, Palette, Tone, glyph},
     transfer::OnConflict,
@@ -181,6 +181,46 @@ impl App {
             Answer::Button(1) => actions.push(Action::ConfirmDelete(true)),
             Answer::Button(_) | Answer::Dismissed => actions.push(Action::ConfirmDelete(false)),
             Answer::None => {}
+        }
+    }
+
+    /// The window was told to close while something was still being copied.
+    pub(crate) fn closing_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let asking = match self.closing {
+            Closing::Asked => true,
+            Closing::Stopping => false,
+            Closing::No | Closing::Now => return,
+        };
+        let labels: Vec<String> = self.jobs.iter().map(|job| job.label.clone()).collect();
+        let sheet = if asking {
+            Sheet {
+                id: "closing",
+                symbol: glyph::COPY,
+                danger: false,
+                title: if labels.len() == 1 { "A transfer is still running" } else { "Transfers are still running" },
+                text: "If you stop, what has been copied so far is removed. What has already been moved stays \
+                       where it is now, and the rest stays where it was.",
+                width: 420.0,
+                buttons: &[("Stop and Close", Tone::Plain, true), ("Keep Going", Tone::Primary, true)],
+                enter: Some(1),
+            }
+        } else {
+            Sheet {
+                id: "closing",
+                symbol: glyph::COPY,
+                danger: false,
+                title: "Finishing up…",
+                text: "QuickSort closes by itself in a moment.",
+                width: 420.0,
+                buttons: &[("Close Now", Tone::Plain, true)],
+                enter: None,
+            }
+        };
+        match (sheet.show(ctx, |ui| name_list(ui, &labels)), asking) {
+            (Answer::Button(0), true) => actions.push(Action::StopAndClose),
+            (Answer::Button(_) | Answer::Dismissed, true) => actions.push(Action::KeepOpen),
+            (Answer::Button(_), false) => actions.push(Action::CloseNow),
+            _ => {}
         }
     }
 

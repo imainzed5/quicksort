@@ -83,6 +83,8 @@ unsafe extern "system" {
         template: HANDLE,
     ) -> HANDLE;
     fn GetFileSizeEx(file: HANDLE, size: *mut i64) -> i32;
+    fn GetFileInformationByHandle(file: HANDLE, info: *mut BY_HANDLE_FILE_INFORMATION) -> i32;
+    fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
     fn CreateFileMappingW(
         file: HANDLE,
         security: *mut c_void,
@@ -131,6 +133,74 @@ struct SHELLEXECUTEINFOW {
     dwHotKey: u32,
     hIconOrMonitor: HANDLE,
     hProcess: HANDLE,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct BY_HANDLE_FILE_INFORMATION {
+    attributes: u32,
+    created: [u32; 2],
+    accessed: [u32; 2],
+    written: [u32; 2],
+    volume: u32,
+    size: [u32; 2],
+    links: u32,
+    index: [u32; 2],
+}
+
+/// Which file or folder a path leads to, whatever the path looks like.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ItemId {
+    /// Its number on its drive (and when it was made, as a second check).
+    Number { volume: u32, index: [u32; 2], created: [u32; 2] },
+    /// Where it really is, for the few network drives that number nothing.
+    Place(PathBuf),
+}
+
+/// What `path` leads to, following links. One folder can be reached by many
+/// paths (through a folder link, a mapped or `subst` drive, another name for
+/// the same server), and those can only be told to be the same by asking.
+/// `None` if it isn't there or can't be looked at.
+pub fn item_id(path: &Path) -> Option<ItemId> {
+    const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000; // needed to open a folder
+    let wide = wide_path(path);
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the name outlives the call, `info` is written by Windows, and
+    // the handle is closed again. No access is asked for, so this works on
+    // files other programs have open and never fetches one from the cloud.
+    let known = unsafe {
+        let file =
+            CreateFileW(wide.as_ptr(), 0, FILE_SHARE_ALL, null_mut(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, null_mut());
+        if file == -1isize as HANDLE {
+            return None;
+        }
+        let known = GetFileInformationByHandle(file, &mut info) != 0;
+        CloseHandle(file);
+        known
+    };
+    if known && info.index != [0, 0] {
+        Some(ItemId::Number { volume: info.volume, index: info.index, created: info.created })
+    } else {
+        std::fs::canonicalize(path).ok().map(ItemId::Place)
+    }
+}
+
+/// Whether two paths lead to one and the same file or folder.
+pub fn same_item(a: &Path, b: &Path) -> bool {
+    item_id(a).is_some_and(|a| item_id(b) == Some(a))
+}
+
+/// Rename `from` to `to` on the same drive, but never over something that
+/// is already there (`std::fs::rename` would replace it).
+pub fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    let (from, to) = (wide_path(from), wide_path(to));
+    // SAFETY: both names are NUL-terminated and outlive the call.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// A whole file mapped read-only into memory for the rest of the run. Its
@@ -240,6 +310,185 @@ impl Drop for Clipboard {
 fn drop_effect_format() -> u32 {
     // SAFETY: valid NUL-terminated string.
     unsafe { RegisterClipboardFormatW(wide("Preferred DropEffect").as_ptr()) }
+}
+
+/// How handing something to another copy of the app went.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sent {
+    Taken,
+    /// Nobody is listening (yet, or any more), or it said no.
+    NotTaken,
+    /// Windows keeps the two apart: the other one runs as administrator.
+    Blocked,
+}
+
+/// Marks what copies of the app send each other.
+const HANDOFF: usize = 0x5153_0001;
+/// More than any path is long.
+const HANDOFF_MAX: usize = 64 * 1024;
+const HANDOFF_CLASS: windows::core::PCWSTR = windows::core::w!("QuickSortHandoff");
+
+type Heard = Box<dyn Fn(Vec<u16>) -> bool>;
+thread_local! {
+    static HEARD: std::cell::RefCell<Option<Heard>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Claim `name` for this user's session. 0 if another program holds it.
+pub fn claim_name(name: &str) -> isize {
+    use windows::{
+        Win32::{
+            Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+            System::Threading::CreateMutexW,
+        },
+        core::PCWSTR,
+    };
+    let name = wide(format!("Local\\{name}"));
+    // SAFETY: the name outlives the call. The error is read straight after,
+    // and says whether the name was there before.
+    unsafe {
+        let Ok(handle) = CreateMutexW(None, false, PCWSTR(name.as_ptr())) else { return 0 };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            release_name(handle.0 as isize);
+            return 0;
+        }
+        handle.0 as isize
+    }
+}
+
+/// Give up a claim (0 is allowed, and does nothing).
+pub fn release_name(claim: isize) {
+    if claim != 0 {
+        // SAFETY: a handle `claim_name` gave out, closed only here.
+        unsafe { CloseHandle(claim as HANDLE) };
+    }
+}
+
+/// Listen under `name` for what other copies of the app send, on a thread
+/// of its own. `heard` answers whether it takes it.
+pub fn receive_units(name: &str, heard: impl Fn(Vec<u16>) -> bool + Send + 'static) {
+    use windows::{Win32::UI::WindowsAndMessaging::*, core::PCWSTR};
+    let name = wide(name);
+    std::thread::spawn(move || {
+        HEARD.set(Some(Box::new(heard)));
+        // SAFETY: an ordinary hidden, message-only window with a message
+        // loop on the thread that made it; the strings outlive the calls.
+        unsafe {
+            let class = WNDCLASSW { lpfnWndProc: Some(handoff_proc), lpszClassName: HANDOFF_CLASS, ..Default::default() };
+            RegisterClassW(&class);
+            let made = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                HANDOFF_CLASS,
+                PCWSTR(name.as_ptr()),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            );
+            if made.is_err() {
+                return;
+            }
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                DispatchMessageW(&msg);
+            }
+        }
+    });
+}
+
+unsafe extern "system" fn handoff_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::{
+        Foundation::LRESULT,
+        System::DataExchange::COPYDATASTRUCT,
+        UI::WindowsAndMessaging::{DefWindowProcW, WM_COPYDATA},
+    };
+    if msg != WM_COPYDATA {
+        // SAFETY: default handling for everything else.
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    // SAFETY: with WM_COPYDATA Windows passes a COPYDATASTRUCT whose data it
+    // has copied into this program for the length of the call. It is checked
+    // before it is read, as any program can send one, and read as bytes,
+    // since nothing says it is aligned.
+    let units = unsafe {
+        let Some(data) = (lparam.0 as *const COPYDATASTRUCT).as_ref() else { return LRESULT(0) };
+        let len = data.cbData as usize;
+        if data.dwData != HANDOFF || len > HANDOFF_MAX || !len.is_multiple_of(2) || (len > 0 && data.lpData.is_null()) {
+            return LRESULT(0);
+        }
+        let bytes = if len == 0 { &[] } else { std::slice::from_raw_parts(data.lpData as *const u8, len) };
+        bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect()
+    };
+    let taken = HEARD.with_borrow(|heard| heard.as_ref().is_some_and(|heard| heard(units)));
+    LRESULT(taken as isize)
+}
+
+/// Send `units` to the copy of the app that listens under `name`, and let
+/// it come to the front.
+pub fn send_units(name: &str, units: &[u16]) -> Sent {
+    use windows::{
+        Win32::{
+            Foundation::{ERROR_ACCESS_DENIED, GetLastError, LPARAM, WPARAM},
+            System::DataExchange::COPYDATASTRUCT,
+            UI::WindowsAndMessaging::*,
+        },
+        core::PCWSTR,
+    };
+    let name = wide(name);
+    let data = COPYDATASTRUCT {
+        dwData: HANDOFF,
+        cbData: std::mem::size_of_val(units) as u32,
+        lpData: units.as_ptr() as *mut c_void,
+    };
+    let mut answer = 0usize;
+    // SAFETY: every pointer outlives the calls, and the message is sent, not
+    // posted, so `data` is only read while this waits.
+    unsafe {
+        let Ok(window) = FindWindowExW(Some(HWND_MESSAGE), None, HANDOFF_CLASS, PCWSTR(name.as_ptr())) else {
+            return Sent::NotTaken;
+        };
+        // This copy was just started by the user, so it may choose who comes
+        // to the front, and passes that on.
+        let mut process = 0;
+        GetWindowThreadProcessId(window, Some(&mut process));
+        let _ = AllowSetForegroundWindow(process);
+        let sent = SendMessageTimeoutW(
+            window,
+            WM_COPYDATA,
+            WPARAM(0),
+            LPARAM(&data as *const COPYDATASTRUCT as isize),
+            SMTO_ABORTIFHUNG,
+            3000,
+            Some(&mut answer),
+        );
+        if sent.0 == 0 && GetLastError() == ERROR_ACCESS_DENIED {
+            return Sent::Blocked;
+        }
+        if sent.0 != 0 && answer == 1 { Sent::Taken } else { Sent::NotTaken }
+    }
+}
+
+/// Bring our window to the front, out of the taskbar if it is there. Safe
+/// to call from any thread.
+pub fn bring_to_front(hwnd: isize) {
+    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
+    let window = HWND(hwnd as *mut c_void);
+    // SAFETY: plain calls on our own window; nothing waits for its thread.
+    unsafe {
+        if IsIconic(window).as_bool() {
+            let _ = ShowWindowAsync(window, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(window);
+    }
 }
 
 /// Copy `bytes` into a block the clipboard can own. Null on failure.

@@ -59,6 +59,10 @@ Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreve
 Name: "{autoprograms}\QuickSort"; Filename: "{app}\quicksort.exe"
 Name: "{autodesktop}\QuickSort"; Filename: "{app}\quicksort.exe"; Tasks: desktopicon
 
+[Registry]
+; So that "quicksort" is enough to start it, from Win+R or another program.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\quicksort.exe"; ValueType: string; ValueName: ""; ValueData: "{app}\quicksort.exe"; Flags: uninsdeletekey
+
 [Run]
 ; Also runs after a silent update, which is what starts the new version.
 Filename: "{app}\quicksort.exe"; Description: "{cm:LaunchProgram,QuickSort}"; Flags: nowait postinstall skipifdoesntexist

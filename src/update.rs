@@ -384,10 +384,12 @@ fn restart(how: &How) -> Result<(), String> {
                 return Err(format!("Can't update {}: {e}", exe.display()));
             }
             let _ = fs::remove_file(new);
-            Command::new(&exe)
-                .spawn()
-                .map(drop)
-                .map_err(|e| format!("QuickSort was updated but couldn't start again ({e}); open it yourself"))
+            // Or the new copy would hand over to this one, which is closing.
+            crate::handoff::let_go();
+            Command::new(&exe).spawn().map(drop).map_err(|e| {
+                crate::handoff::take_back();
+                format!("QuickSort was updated but couldn't start again ({e}); open it yourself")
+            })
         }
         How::Page => Err("There is nothing downloaded to install".to_owned()),
     }

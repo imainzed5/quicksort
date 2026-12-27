@@ -21,6 +21,7 @@ QuickSort exists because Windows Explorer gets slow and stops responding. Its on
 
 - **A calm, Finder-like look** — a full-height sidebar, a toolbar with the folder name as its title, tabs, and a path bar and status line along the bottom. Segoe UI, Windows' own Fluent icons and your Windows accent colour, in light or dark.
 - **The app's own title bar** — the toolbar doubles as the title bar. Resizing from every edge, Snap Layouts on the maximise button, dragging by empty space and the window menu all still work. "Windows title bar" in the More menu brings back the standard one.
+- **One window** — starting QuickSort again, or opening a folder with it from another program, brings the open window to the front and shows the folder in a tab.
 - **Updates itself** — once a day it looks on GitHub for a new version and downloads it in the background. A **Restart to update** button then appears in the toolbar; after the restart your tabs are back where they were. "Check for updates" in the More menu looks straight away, and the automatic check can be turned off there.
 
 **Getting around**
@@ -38,6 +39,7 @@ QuickSort exists because Windows Explorer gets slow and stops responding. Its on
 
 - **List view** — zebra rows and a selection in the accent colour; columns Name, Date Modified, Size and Kind, which you can resize by dragging (the widths are remembered). Dates read "Today, 10:22"; kinds read "PNG image" or "PDF document". Names sort the way people read them (`file2` before `file10`).
 - **Folders open in place** — click the triangle before a folder (or press `Right`) to show what is inside, indented under it, as deep as you like; `Left` closes it again. Opened folders stay open after a refresh, and are kept up to date like the folder itself.
+- **Folder links and shortcuts** — a link to a folder (a junction or symbolic link) opens like any folder, and is marked "Folder link"; a shortcut to a folder opens here too, not in Explorer.
 - **Thumbnail view** — picture previews where Windows can make them, folders drawn in the accent colour.
 - **Quick Look** (`Space`) — the selected item large, in a panel over the list: text files as text, pictures, PDFs and videos as a large preview, folders with how much they hold. It follows the selection as you move it; `Space` or `Esc` puts it away.
 - **Preview pane** (`Ctrl+P`) — the picture, name and kind, an Information list (modified, exact size, the folder it is in), buttons for Open, Copy path, Zip and more, and the start of a text file. For a folder, how much is inside.
@@ -60,7 +62,9 @@ QuickSort exists because Windows Explorer gets slow and stops responding. Its on
 **Copying safely**
 
 - **A name clash stops and asks** before anything is touched: Keep both / Replace / Skip, for all of them or name by name.
-- **Replace never destroys the old file first.** The new file is written beside it and swapped in only once it is complete, so a failed or cancelled copy leaves the original intact.
+- **A file gets its name only once it is complete.** Until then it is written beside its place under a temporary name (`~qs-….tmp`), so nothing that stops a copy, not even a crash or a power cut, leaves a broken file that looks whole. A file being replaced stays as it was until that moment.
+- **Nothing is put in place of itself.** One folder can be reached by several paths (a folder link, a mapped drive); QuickSort asks Windows whether two paths lead to the same thing before it moves or replaces anything.
+- **Closing asks first** while something is still being copied: keep going, or stop and close.
 - **Queue, pause and cancel** — jobs run one at a time; a progress ring in the toolbar opens their list, where each shows progress, speed and time remaining, and can be paused or cancelled. A cancelled copy removes what it had made so far.
 - **Free space is checked first**, not discovered an hour in.
 - **Every problem is listed** — one locked file does not stop the rest, and the items that failed can be retried on their own.
@@ -76,11 +80,13 @@ Both kinds update themselves (see Features). A portable copy replaces its own `q
 
 The releases aren't code-signed yet, so the first time you run the setup program or `quicksort.exe`, Windows SmartScreen may say it "protected your PC". Choose **More info**, then **Run anyway**.
 
-You can also open a folder directly:
+You can also open a folder directly, or give it a file to show that file selected in its folder (the file itself is not opened):
 
 ```powershell
 quicksort.exe "C:\some\folder"
 ```
+
+If QuickSort is already open, the folder opens there in a tab. This is also how another program can use it as its file manager. The setup program registers the name, so `quicksort` alone works from `Win+R`.
 
 Settings (window size, view options, open tabs, pinned folders) are kept in `%APPDATA%\QuickSort`, and downloaded updates wait in `%LOCALAPPDATA%\QuickSort\updates` until they are installed.
 
@@ -148,6 +154,7 @@ The workflow tests and builds QuickSort, makes the setup program with [Inno Setu
 - **UI:** [egui](https://github.com/emilk/egui) / eframe with the OpenGL (`glow`) renderer, chosen over wgpu for lower memory use and a smaller executable.
 - **Threading:** workers send results to the UI over a channel and request a repaint. Each listing carries a generation number, so a result for a folder you have already left is dropped.
 - **Drawing only what is needed:** only visible rows are built; column texts are written once when a folder is read; a folder still streaming in is re-sorted a few times a second rather than once per batch; icons and thumbnails live in a cache with a memory budget.
+- **One window:** the first copy holds a named mutex and listens on a hidden message window; a later one sends it its path (`WM_COPYDATA`) and ends. A path that arrives this way is only ever shown, never opened or run.
 - **Windows integration:** the clipboard, copy engine, change notifications and network enumeration call Win32 directly; the shell menu, drag and drop, icons and thumbnails go through COM using the [`windows`](https://crates.io/crates/windows) crate.
 - **Updates:** the newest release's `update.txt` is fetched through WinHTTP and the download is checked against its SHA-256 with Windows' own CNG, so there are no networking or crypto libraries. An installed copy runs the new setup program silently. A portable copy renames its running executable aside (Windows allows that), puts the new one in its place, and deletes the old one at the next start.
 - **Look:** fonts come from the Windows font folder (Segoe UI, Segoe Fluent Icons, with egui's own fonts as a fallback), mapped into memory rather than read in, and the accent colour from the registry. Questions are centred cards with the default button in the accent. The title bar is the app's own: a small hook in front of the window's message handler removes the Windows caption but keeps the frame, so resizing and Snap behave as usual.
@@ -156,6 +163,7 @@ The workflow tests and builds QuickSort, makes the setup program with [Inno Setu
 | --- | --- |
 | `src/main.rs` | App state, tabs, the two panes, navigation, receiving worker results |
 | `src/actions.rs` | Everything the user can do, as values, and what each one does |
+| `src/handoff.rs` | One window: a second start hands its path to the copy that is open |
 | `src/input.rs` | Keyboard and mouse-button shortcuts |
 | `src/views.rs` | Sidebar, toolbar, tab strip, path bar, status line, preview pane |
 | `src/list.rs` | The folder list (with folders opened in place) and the thumbnail grid |
@@ -188,6 +196,8 @@ QuickSort is at an early stage (version 0.1.1).
 - Windows only.
 - The copy engine, undo, rename, zip, folder watcher, settings and icon cache are covered by unit tests (`cargo test`). The newer parts of the interface — the app's own title bar, folders opened in place, two panes, tab dragging, batch rename, the per-name clash choices, the pause button, Quick Look and the Recycle Bin and Network pages — have had only light hands-on testing so far.
 - Undo cannot bring back a file that was replaced or deleted permanently. Undoing a copy or a new item sends it to the Recycle Bin.
+- A folder link is not copied: it is left out, and the status line says so. What is inside a folder link opened up in the list refreshes with `F5`, not by itself.
+- After a crash or a power cut in the middle of a copy, a `~qs-….tmp` file can stay behind. It is safe to delete.
 - Zip only: other archive formats, and password-protected zips, are not supported.
 - There is no separate "This PC" page; drives are shown on Home and in the sidebar.
 - Video thumbnails appear only for formats Windows itself can preview.

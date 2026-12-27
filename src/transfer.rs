@@ -1,11 +1,14 @@
 // Copying and moving files: with live progress, pause and cancel, and a
 // choice about what to do when a name already exists at the destination.
 //
-// Two rules keep it safe. A file that is being replaced is only swapped for
-// the new one once the new one is completely written, so a failed or
-// cancelled copy never costs the file that was there. And a copy that is
+// Three rules keep it safe. A file only gets its name once it is completely
+// written: until then it has a temporary one beside it, so whatever stops the
+// copy (a cancel, a crash, the power going) never leaves a broken file that
+// looks whole, and never costs the file it was to replace. A copy that is
 // cancelled removes what it had created so far, leaving no half-copied
-// folders behind.
+// folders behind. And nothing is ever put in place of itself: one folder can
+// be reached by several paths, so it is Windows that is asked whether two
+// paths lead to the same thing, not their spelling.
 //
 // Like everything slow, it runs on a worker thread: jobs wait in one queue
 // and run one after the other, so two big copies don't fight over the disk.
@@ -29,7 +32,11 @@ use eframe::egui;
 use crate::{
     fsops::{Msg, UndoOp, remove_file_force, taken, unique_dest},
     util::human_size,
+    win::{self, ItemId, item_id, same_item},
 };
+
+/// Why an item is left alone that was to replace itself.
+const SAME_ITEM: &str = "it is already there: both paths lead to this same item";
 
 /// Shared between the worker (which updates it) and the UI (which draws it
 /// and may set `cancel` or `paused`).
@@ -163,6 +170,9 @@ struct Run<'a> {
     /// The item in hand replaced or merged into something that was already
     /// there, so undoing it would not give back what was there before.
     replaced: bool,
+    /// The folder being pasted into and every folder it is in, looked up
+    /// once (see `dest_line`).
+    dest_line: Option<Vec<ItemId>>,
     /// Never use a rename to move: behave as if the destination were on
     /// another drive. Lets the tests reach the copy-then-delete path.
     no_rename: bool,
@@ -170,7 +180,24 @@ struct Run<'a> {
 
 impl<'a> Run<'a> {
     fn new(progress: &'a Progress, no_rename: bool) -> Self {
-        Self { progress, failures: Vec::new(), skipped_links: 0, created: Vec::new(), replaced: false, no_rename }
+        Self {
+            progress,
+            failures: Vec::new(),
+            skipped_links: 0,
+            created: Vec::new(),
+            replaced: false,
+            dest_line: None,
+            no_rename,
+        }
+    }
+
+    /// What `dest_dir` (the same for the whole job) really is, followed by
+    /// every folder above it, however its path is written.
+    fn dest_line(&mut self, dest_dir: &Path) -> &[ItemId] {
+        self.dest_line.get_or_insert_with(|| {
+            let real = fs::canonicalize(dest_dir).unwrap_or_else(|_| dest_dir.to_path_buf());
+            real.ancestors().filter_map(item_id).collect()
+        })
     }
 
     fn fail(&mut self, path: &Path, error: impl Display) {
@@ -281,16 +308,41 @@ fn copy_file(src: &Path, dst: &Path, progress: &Progress) -> io::Result<()> {
     Ok(())
 }
 
-/// A name next to `dst` that nothing else uses, for writing a replacement
-/// before it takes `dst`'s place.
+/// A name next to `dst` that nothing else uses, for writing a file before it
+/// takes `dst`'s place.
 fn temp_beside(dst: &Path) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     dst.with_file_name(format!("~qs-{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Relaxed)))
 }
 
+/// Whether `name` is a file this running copy of the app is still writing.
+/// Lists leave those out. One left behind by a crash does show, so that it
+/// can be deleted.
+pub(crate) fn is_being_written(name: &str) -> bool {
+    name.strip_prefix("~qs-")
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(id, _)| id.parse() == Ok(std::process::id()))
+}
+
+/// Do `rename`, trying again for a moment if the file is in use: a virus
+/// scanner likes to open a file the instant it has been written.
+fn when_let_go(mut rename: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    for pause in [20, 80, 200] {
+        match rename() {
+            Err(e) if matches!(e.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION)) => {
+                thread::sleep(Duration::from_millis(pause));
+            }
+            done => return done,
+        }
+    }
+    rename()
+}
+
 /// Put the finished `tmp` where `dst` is, in one step.
 fn swap_in(tmp: &Path, dst: &Path) -> io::Result<()> {
-    match fs::rename(tmp, dst) {
+    when_let_go(|| match fs::rename(tmp, dst) {
         // A read-only file can't be replaced until that mark is taken off.
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
             let mut permissions = fs::symlink_metadata(dst)?.permissions();
@@ -303,35 +355,26 @@ fn swap_in(tmp: &Path, dst: &Path) -> io::Result<()> {
             fs::rename(tmp, dst)
         }
         other => other,
-    }
+    })
 }
 
-/// Copy `src` to `dst` without ever leaving `dst` damaged. If a file is
-/// already there, the new one is written beside it under a temporary name
-/// and swapped in only once it is complete.
-fn copy_file_safely(src: &Path, dst: &Path, run: &mut Run) -> io::Result<()> {
-    if taken(dst) {
-        let tmp = temp_beside(dst);
-        let result = copy_file(src, &tmp, run.progress).and_then(|()| swap_in(&tmp, dst));
-        if result.is_err() {
-            let _ = remove_file_force(&tmp);
-        } else {
-            run.replaced = true;
-        }
-        result
+/// Copy `src` to `dst` without ever leaving `dst` damaged or half written:
+/// the copy is made beside it under a temporary name and gets its real one
+/// only once it is complete. `replacing` says whether a file is there now;
+/// if not, one that turns up meanwhile is left alone and this fails.
+fn copy_file_safely(src: &Path, dst: &Path, replacing: bool, run: &mut Run) -> io::Result<()> {
+    let tmp = temp_beside(dst);
+    let result = copy_file(src, &tmp, run.progress).and_then(|()| {
+        if replacing { swap_in(&tmp, dst) } else { when_let_go(|| win::rename_new(&tmp, dst)) }
+    });
+    if result.is_err() {
+        let _ = remove_file_force(&tmp);
+    } else if replacing {
+        run.replaced = true;
     } else {
-        match copy_file(src, dst, run.progress) {
-            Ok(()) => {
-                run.created.push(dst.to_path_buf());
-                Ok(())
-            }
-            Err(e) => {
-                // Nothing was here before, so whatever is here now is ours.
-                let _ = remove_file_force(dst);
-                Err(e)
-            }
-        }
+        run.created.push(dst.to_path_buf());
     }
+    result
 }
 
 /// Copy `src` (a file or a whole folder) to `dst`; when `moving`, each file's
@@ -357,8 +400,15 @@ fn copy_tree(src: &Path, dst: &Path, moving: bool, run: &mut Run) -> Result<(), 
         run.skipped_links += 1;
         return Ok(());
     }
+    let there = taken(dst);
+    if there && same_item(src, dst) {
+        // Reached by another path, or by a folder link further in. Going on
+        // would swap a copy in and then remove "the original": the same file.
+        run.fail(src, SAME_ITEM);
+        return Ok(());
+    }
     if md.is_dir() {
-        if !taken(dst) {
+        if !there {
             if let Err(e) = fs::create_dir(dst) {
                 run.fail(src, e);
                 return Ok(());
@@ -390,12 +440,12 @@ fn copy_tree(src: &Path, dst: &Path, moving: bool, run: &mut Run) -> Result<(), 
         return Ok(());
     }
 
-    if dst.is_dir() {
+    if there && dst.is_dir() {
         run.fail(src, "a folder with this name is in the way");
         return Ok(());
     }
     run.progress.set_current(src);
-    match copy_file_safely(src, dst, run) {
+    match copy_file_safely(src, dst, there, run) {
         Ok(()) => {
             if moving && let Err(e) = remove_file_force(src) {
                 run.fail(src, format!("copied, but the original could not be removed: {e}"));
@@ -407,8 +457,9 @@ fn copy_tree(src: &Path, dst: &Path, moving: bool, run: &mut Run) -> Result<(), 
     Ok(())
 }
 
-/// Whether two paths name the same place, ignoring upper and lower case.
-fn same_path(a: &Path, b: &Path) -> bool {
+/// Whether two paths are written the same, ignoring upper and lower case.
+/// Two that are not may still lead to the same place (see `win::same_item`).
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     a.components().count() == b.components().count() && is_inside(a, b)
 }
 
@@ -450,7 +501,7 @@ pub(crate) fn move_path(from: &Path, to: &Path) -> io::Result<()> {
 /// How one top-level item ended up.
 #[derive(Debug)]
 pub(crate) enum Pasted {
-    /// Left out because of a name clash.
+    /// Left out because of a name clash, or because it is a link to a folder.
     Skipped,
     /// Copied or moved to `dst`. `clean` means nothing that existed before
     /// was replaced or merged into, so it can be undone exactly.
@@ -464,10 +515,15 @@ pub(crate) enum Pasted {
 /// `run.failures` instead, and the rest of the folder still goes.
 fn paste_item(src: &Path, dest_dir: &Path, cut: bool, on_conflict: OnConflict, run: &mut Run) -> io::Result<Pasted> {
     let name = src.file_name().ok_or_else(|| io::Error::other("can't copy a drive root"))?;
-    if is_inside(dest_dir, src) {
+    let is_folder = fs::symlink_metadata(src)?.is_dir();
+    let inside_itself = is_inside(dest_dir, src)
+        || (is_folder && item_id(src).is_some_and(|id| run.dest_line(dest_dir).contains(&id)));
+    if inside_itself {
         return Err(io::Error::other("can't put a folder inside itself"));
     }
-    let same_folder = src.parent().is_some_and(|parent| same_path(parent, dest_dir));
+    let same_folder = src.parent().is_some_and(|parent| {
+        same_path(parent, dest_dir) || item_id(parent).is_some_and(|id| run.dest_line(dest_dir).first() == Some(&id))
+    });
     if cut && same_folder {
         // Moving something to where it already is.
         return Ok(Pasted::Done { dst: src.to_path_buf(), clean: false });
@@ -486,6 +542,9 @@ fn paste_item(src: &Path, dest_dir: &Path, cut: bool, on_conflict: OnConflict, r
         plain
     };
     let fresh = !taken(&dst);
+    if !fresh && same_item(src, &dst) {
+        return Err(io::Error::other(SAME_ITEM));
+    }
     run.created.clear();
     run.replaced = false;
     let problems_before = run.failures.len();
@@ -494,8 +553,7 @@ fn paste_item(src: &Path, dest_dir: &Path, cut: bool, on_conflict: OnConflict, r
         // On the same drive a rename is instant, and it replaces an existing
         // file in a single step: the old file is there until the new one is.
         // (A folder can't be renamed over a folder; that is merged below.)
-        let src_is_file = !fs::symlink_metadata(src)?.is_dir();
-        let can_rename = fresh || (src_is_file && dst.is_file());
+        let can_rename = fresh || (!is_folder && dst.is_file());
         if !run.no_rename && can_rename && fs::rename(src, &dst).is_ok() {
             return Ok(Pasted::Done { dst, clean: fresh });
         }
@@ -507,7 +565,10 @@ fn paste_item(src: &Path, dest_dir: &Path, cut: bool, on_conflict: OnConflict, r
         }
     }
 
+    let links_before = run.skipped_links;
     match copy_tree(src, &dst, cut, run) {
+        // The item itself is a link to a folder, and was left out.
+        Ok(()) if !is_folder && run.skipped_links > links_before => return Ok(Pasted::Skipped),
         Ok(()) => {}
         Err(Cancelled) => {
             // A cancelled copy takes back what it made. A cancelled move
@@ -526,13 +587,23 @@ fn paste_item(src: &Path, dest_dir: &Path, cut: bool, on_conflict: OnConflict, r
 
 /// Names in the request that already exist at the destination.
 pub(crate) fn find_clashes(req: &PasteRequest) -> Vec<String> {
-    req.sources
-        .iter()
-        .filter(|src| !src.parent().is_some_and(|parent| same_path(parent, &req.dest_dir)))
-        .filter_map(|src| src.file_name())
-        .filter(|name| taken(&req.dest_dir.join(name)))
-        .map(|name| name.to_string_lossy().into_owned())
-        .collect()
+    // What is already in the destination folder doesn't clash with itself.
+    // The items mostly come from one folder, so that is looked at only once.
+    let dest = item_id(&req.dest_dir);
+    let mut last: Option<(&Path, bool)> = None;
+    let mut clashes = Vec::new();
+    for src in &req.sources {
+        let (Some(parent), Some(name)) = (src.parent(), src.file_name()) else { continue };
+        let at_home = match last {
+            Some((known, answer)) if known == parent => answer,
+            _ => same_path(parent, &req.dest_dir) || (dest.is_some() && item_id(parent) == dest),
+        };
+        last = Some((parent, at_home));
+        if !at_home && taken(&req.dest_dir.join(name)) {
+            clashes.push(name.to_string_lossy().into_owned());
+        }
+    }
+    clashes
 }
 
 /// Do the whole request on the calling thread.

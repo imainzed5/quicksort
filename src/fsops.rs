@@ -20,7 +20,7 @@ use eframe::egui;
 
 use crate::{
     settings,
-    transfer::{Outcome, PasteRequest},
+    transfer::{Outcome, PasteRequest, is_being_written},
     util,
 };
 
@@ -29,7 +29,10 @@ pub struct Entry {
     pub name_lower: String,
     pub path: PathBuf,
     pub ext: String,
+    /// A folder, or a link to one: it opens like any other.
     pub is_dir: bool,
+    /// A link to a folder that is really somewhere else.
+    pub is_link: bool,
     pub hidden: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
@@ -90,6 +93,9 @@ pub enum Msg {
     NoRecycleBin(Vec<PathBuf>, Vec<PathBuf>),
     /// What a typed path turned out to be, for the tab that asked.
     Resolved(u64, PathBuf, PathKind),
+    /// Another copy of the app was started with this path and handed it over
+    /// (see `handoff`): show it in a tab.
+    Show(PathBuf, PathKind),
     /// An icon or thumbnail is ready (or could not be made).
     Image(String, Option<crate::shell::Pixels>),
     /// The folder with this listing id changed on disk.
@@ -339,12 +345,21 @@ fn is_hidden(_md: &fs::Metadata, name: &str) -> bool {
     name.starts_with('.')
 }
 
+/// Whether something listed is a link to a folder (a junction or a symbolic
+/// link). Windows says so in the listing itself; where it leads isn't looked
+/// at, as that could be a server that is off.
+fn is_folder_link(kind: fs::FileType) -> bool {
+    use std::os::windows::fs::FileTypeExt;
+    kind.is_symlink_dir()
+}
+
 fn make_entry(item: &fs::DirEntry, name: String, name_lower: String, found_in: String) -> Entry {
     // On Windows this metadata comes with the directory listing itself, so
     // it costs no extra disk access per file.
     let md = item.metadata().ok();
     let path = item.path();
-    let is_dir = md.as_ref().is_some_and(|m| m.is_dir());
+    let is_link = md.as_ref().is_some_and(|m| is_folder_link(m.file_type()));
+    let is_dir = is_link || md.as_ref().is_some_and(|m| m.is_dir());
     let ext = if is_dir {
         String::new()
     } else {
@@ -356,7 +371,7 @@ fn make_entry(item: &fs::DirEntry, name: String, name_lower: String, found_in: S
     Entry {
         hidden: md.as_ref().is_some_and(|m| is_hidden(m, &name)),
         modified_text: util::friendly_time(modified),
-        type_text: util::type_label(is_dir, &ext),
+        type_text: if is_link { "Folder link".to_owned() } else { util::type_label(is_dir, &ext) },
         size_text: if is_dir { String::new() } else { util::human_size(size) },
         icon_key: crate::icons::icon_key(is_dir, &ext, &path),
         thumb_key: crate::icons::thumb_key(&path, stamp),
@@ -367,6 +382,7 @@ fn make_entry(item: &fs::DirEntry, name: String, name_lower: String, found_in: S
         path,
         ext,
         is_dir,
+        is_link,
         found_in,
         depth: 0,
     }
@@ -410,7 +426,7 @@ pub fn spawn_search(
                 }
                 let name = item.file_name().to_string_lossy().into_owned();
                 let lower = name.to_lowercase();
-                if lower.contains(&query) {
+                if lower.contains(&query) && !is_being_written(&name) {
                     batch.push(make_entry(&item, name, lower, shown.clone()));
                     found += 1;
                     if found >= SEARCH_CAP {
@@ -450,16 +466,29 @@ pub enum PathKind {
     Missing,
 }
 
+fn path_kind(path: &Path) -> PathKind {
+    match fs::metadata(path) {
+        Ok(md) if md.is_dir() => PathKind::Folder,
+        Ok(_) => PathKind::File,
+        Err(_) => PathKind::Missing,
+    }
+}
+
 /// Find out what a typed path is. A dead network path can take many seconds
 /// to answer, so the window never waits for this directly.
 pub fn spawn_resolve(path: PathBuf, tab_id: u64, tx: Sender<Msg>, ctx: egui::Context) {
     thread::spawn(move || {
-        let kind = match fs::metadata(&path) {
-            Ok(md) if md.is_dir() => PathKind::Folder,
-            Ok(_) => PathKind::File,
-            Err(_) => PathKind::Missing,
-        };
+        let kind = path_kind(&path);
         let _ = tx.send(Msg::Resolved(tab_id, path, kind));
+        ctx.request_repaint();
+    });
+}
+
+/// The same for a path handed over by another copy of the app.
+pub fn spawn_show(path: PathBuf, tx: Sender<Msg>, ctx: egui::Context) {
+    thread::spawn(move || {
+        let kind = path_kind(&path);
+        let _ = tx.send(Msg::Show(path, kind));
         ctx.request_repaint();
     });
 }
@@ -485,6 +514,9 @@ pub fn spawn_load(path: PathBuf, generation: u64, live: Arc<AtomicU64>, tx: Send
                 return;
             }
             let name = item.file_name().to_string_lossy().into_owned();
+            if is_being_written(&name) {
+                continue;
+            }
             let lower = name.to_lowercase();
             batch.push(make_entry(&item, name, lower, String::new()));
 
@@ -520,6 +552,9 @@ pub fn spawn_children(
                     return;
                 }
                 let name = item.file_name().to_string_lossy().into_owned();
+                if is_being_written(&name) {
+                    continue;
+                }
                 let lower = name.to_lowercase();
                 let mut entry = make_entry(&item, name, lower, String::new());
                 entry.depth = depth;
@@ -610,7 +645,7 @@ pub fn spawn_suggest(typed: String, request: u64, tx: Sender<Msg>, ctx: egui::Co
         let mut found: Vec<PathBuf> = reader
             .flatten()
             .take(20_000)
-            .filter(|item| item.file_type().is_ok_and(|t| t.is_dir()))
+            .filter(|item| item.file_type().is_ok_and(|t| t.is_dir() || is_folder_link(t)))
             .filter(|item| item.file_name().to_string_lossy().to_lowercase().starts_with(&prefix))
             .map(|item| item.path())
             .collect();
@@ -901,8 +936,18 @@ pub fn spawn_clipboard_get(tab_id: u64, tx: Sender<Msg>, ctx: egui::Context) {
 
 /// Open a file with whatever program Windows uses for it. Starting a program
 /// can take a moment (and a broken file association much longer).
-pub fn spawn_open(path: PathBuf, tx: Sender<Msg>, ctx: egui::Context) {
+/// (A shortcut to a folder is shown in tab `tab_id` instead: Windows would
+/// open it in Explorer.)
+pub fn spawn_open(path: PathBuf, tab_id: u64, tx: Sender<Msg>, ctx: egui::Context) {
     thread::spawn(move || {
+        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+            && let Some(target) = crate::shell::shortcut_target(&path)
+            && target.is_dir()
+        {
+            let _ = tx.send(Msg::Resolved(tab_id, target, PathKind::Folder));
+            ctx.request_repaint();
+            return;
+        }
         if let Err(e) = open::that_detached(&path) {
             let _ = tx.send(Msg::Status(format!("Could not open {}: {e}", path.display())));
             ctx.request_repaint();

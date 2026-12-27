@@ -368,3 +368,109 @@ fn search_finds_matches_in_subfolders_with_where_they_were_found() {
         ]
     );
 }
+
+// ---- links to folders ---------------------------------------------------
+
+/// dir/real/inside.txt, and dir/jump, a folder link to dir/real.
+fn with_folder_link(tag: &str) -> TempDir {
+    let t = TempDir::new(tag);
+    fs::create_dir(t.0.join("real")).unwrap();
+    fs::write(t.0.join("real").join("inside.txt"), "x").unwrap();
+    let made = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([t.0.join("jump"), t.0.join("real")])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "could not make a folder link");
+    t
+}
+
+/// Everything a listing of `dir` gives.
+fn list(dir: &Path) -> Vec<Entry> {
+    let (tx, rx) = mpsc::channel();
+    spawn_load(dir.to_path_buf(), 1, Arc::new(AtomicU64::new(1)), tx, egui::Context::default());
+    let mut entries = Vec::new();
+    loop {
+        match rx.recv_timeout(Duration::from_secs(10)).expect("listing timed out") {
+            Msg::Batch(_, mut batch) => entries.append(&mut batch),
+            Msg::Done(_, error) => {
+                assert!(error.is_none());
+                entries.sort_by(|a, b| a.name.cmp(&b.name));
+                return entries;
+            }
+            _ => panic!("unexpected message"),
+        }
+    }
+}
+
+#[test]
+fn a_folder_link_is_a_folder_in_the_list() {
+    let t = with_folder_link("link-list");
+    let entries = list(&t.0);
+    let seen: Vec<_> = entries.iter().map(|e| (e.name.as_str(), e.is_dir, e.is_link, e.type_text.as_str())).collect();
+    assert_eq!(seen, [("jump", true, true, "Folder link"), ("real", true, false, "Folder")]);
+    // It opens, with what it leads to inside.
+    let inside = list(&t.0.join("jump"));
+    assert_eq!(inside.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["inside.txt"]);
+}
+
+#[test]
+fn deleting_a_folder_link_for_good_leaves_the_folder() {
+    let t = with_folder_link("link-delete");
+    delete_forever(&[t.0.join("jump")]);
+    assert!(!taken(&t.0.join("jump")));
+    assert!(t.0.join("real").join("inside.txt").exists());
+}
+
+#[test]
+fn files_still_being_copied_are_not_listed() {
+    let t = TempDir::new("unfinished");
+    fs::write(t.0.join("done.txt"), "x").unwrap();
+    fs::write(t.0.join(format!("~qs-{}-1.tmp", std::process::id())), "half").unwrap();
+    assert_eq!(list(&t.0).iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["done.txt"]);
+}
+
+/// A shortcut made the way Windows' own programs make one.
+fn shortcut(at: &Path, to: &str) {
+    let script = format!(
+        "$l = (New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $l.TargetPath = '{to}'; $l.Save()",
+        at.display()
+    );
+    let made = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &script]).output().unwrap();
+    assert!(made.status.success() && at.exists(), "could not make a shortcut");
+}
+
+#[test]
+fn a_shortcut_to_a_folder_opens_here() {
+    let t = TempDir::new("shortcut");
+    let folder = t.0.join("Caf\u{e9} files");
+    fs::create_dir(&folder).unwrap();
+    let link = t.0.join("go.LNK");
+    shortcut(&link, &folder.display().to_string());
+    assert!(crate::win::same_item(&crate::shell::shortcut_target(&link).unwrap(), &folder));
+
+    let (tx, rx) = mpsc::channel();
+    spawn_open(link, 5, tx, egui::Context::default());
+    match rx.recv_timeout(Duration::from_secs(10)).expect("nothing came back") {
+        Msg::Resolved(5, path, PathKind::Folder) => assert!(crate::win::same_item(&path, &folder)),
+        _ => panic!("the shortcut was not shown as a folder"),
+    }
+    assert!(crate::shell::shortcut_target(&t.0.join("missing.lnk")).is_none());
+}
+
+#[test]
+fn a_path_handed_over_is_looked_at_first() {
+    let t = TempDir::new("handed");
+    fs::write(t.0.join("a.txt"), "x").unwrap();
+    let kind_of = |path: PathBuf| {
+        let (tx, rx) = mpsc::channel();
+        spawn_show(path.clone(), tx, egui::Context::default());
+        match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Msg::Show(shown, kind) if shown == path => kind,
+            _ => panic!("unexpected message"),
+        }
+    };
+    assert!(matches!(kind_of(t.0.clone()), PathKind::Folder));
+    assert!(matches!(kind_of(t.0.join("a.txt")), PathKind::File));
+    assert!(matches!(kind_of(t.0.join("nope")), PathKind::Missing));
+}

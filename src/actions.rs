@@ -7,13 +7,14 @@
 use std::{
     collections::HashSet,
     path::PathBuf,
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 
 use eframe::egui;
 
 use crate::{
-    App, BatchRename, ConfirmDelete, Page, Place, Rename, SortKey,
+    App, BatchRename, Closing, ConfirmDelete, Page, Place, Rename, SortKey,
     fsops::{self, Msg},
     shell,
     transfer::{OnConflict, PasteRequest, Work},
@@ -132,6 +133,12 @@ pub(crate) enum Action {
     ToggleDual,
     /// Work in the other pane.
     SwitchPane,
+    /// Keep the window open after all: the transfers go on.
+    KeepOpen,
+    /// Cancel the transfers and close once they have stopped.
+    StopAndClose,
+    /// Close now, without waiting for them.
+    CloseNow,
     /// Look for a new version now, from the menu.
     CheckForUpdates,
     /// Restart into the downloaded version (or open its download page).
@@ -338,6 +345,17 @@ impl App {
                 self.switch_tab(next, ctx);
             }
             Action::ToggleDual => self.toggle_dual(ctx),
+            Action::KeepOpen => self.closing = Closing::No,
+            Action::StopAndClose => {
+                for job in &self.jobs {
+                    job.progress.cancel.store(true, Ordering::Relaxed);
+                }
+                self.closing = Closing::Stopping;
+            }
+            Action::CloseNow => {
+                self.closing = Closing::Now;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             Action::CheckForUpdates => self.check_for_updates(true, ctx),
             Action::InstallUpdate => self.install_update(ctx),
             Action::SwitchPane => {
@@ -354,7 +372,7 @@ impl App {
                 if e.is_dir {
                     self.navigate(path, ctx);
                 } else {
-                    fsops::spawn_open(path, self.tx.clone(), ctx.clone());
+                    fsops::spawn_open(path, self.tab.id, self.tx.clone(), ctx.clone());
                 }
             }
             Action::OpenSelected => {

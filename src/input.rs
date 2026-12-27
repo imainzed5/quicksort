@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::{App, Page, actions::Action, win};
+use crate::{App, Closing, Page, actions::Action, win};
 
 /// Letters typed over the list within this long of each other are one word
 /// to jump to; after a longer pause a new word starts.
@@ -92,6 +92,7 @@ impl App {
             || self.confirm_delete.is_some()
             || self.batch.is_some()
             || self.report.is_some()
+            || self.closing != Closing::No
             || self.trash.as_ref().is_some_and(|bin| bin.confirm.is_some());
         if ctx.text_edit_focused() || asking {
             self.typeahead.0.clear();

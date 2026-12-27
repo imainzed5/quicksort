@@ -511,3 +511,166 @@ fn undoing_a_move_puts_things_back() {
     assert_eq!(read(t.0.join("src/d/x.txt")), "x");
     assert!(names_in(&t.0.join("dst")).is_empty());
 }
+
+// ---- one folder, reached by two paths -----------------------------------
+
+/// Make `link` a folder link (a junction, which needs no special rights) to `to`.
+fn folder_link(link: &Path, to: &Path) {
+    // `cmd` takes a "/" in a path for one of its switches.
+    let plain = |path: &Path| path.display().to_string().replace('/', "\\");
+    let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J", &plain(link), &plain(to)]).output().unwrap();
+    assert!(made.status.success(), "could not make a folder link");
+}
+
+/// real/photos/a.txt = "only copy", and `link`, a folder link to `real`.
+fn linked_setup(tag: &str) -> (TempDir, PathBuf, PathBuf) {
+    let t = TempDir::new(tag);
+    let (real, link) = (t.0.join("real"), t.0.join("link"));
+    fs::create_dir_all(real.join("photos")).unwrap();
+    fs::write(real.join("photos/a.txt"), "only copy").unwrap();
+    folder_link(&link, &real);
+    (t, real, link)
+}
+
+#[test]
+fn moving_a_folder_onto_itself_through_a_link_loses_nothing() {
+    let (_t, real, link) = linked_setup("self-move");
+    for no_rename in [false, true] {
+        let req = request(vec![link.join("photos")], &real, true, OnConflict::Replace);
+        assert!(find_clashes(&req).is_empty(), "it is already there, so there is nothing to ask");
+        let outcome = run_paste_with(&req, &Progress::default(), no_rename);
+        assert!(outcome.failures.is_empty(), "{}", outcome.text);
+        assert_eq!(read(real.join("photos/a.txt")), "only copy");
+        assert_eq!(names_in(&real), ["photos"]);
+    }
+}
+
+#[test]
+fn accents_in_another_case_are_the_same_folder() {
+    let t = TempDir::new("accents");
+    let real = t.0.join("\u{c9}t\u{e9}");
+    fs::create_dir_all(real.join("photos")).unwrap();
+    fs::write(real.join("photos/a.txt"), "only copy").unwrap();
+    let other = t.0.join("\u{e9}T\u{c9}");
+    let req = request(vec![other.join("photos")], &real, true, OnConflict::Replace);
+    assert!(find_clashes(&req).is_empty());
+    run_paste(&req, &Progress::default());
+    assert_eq!(read(real.join("photos/a.txt")), "only copy");
+}
+
+#[test]
+fn copying_next_to_itself_through_a_link_gets_a_new_name() {
+    let (_t, real, link) = linked_setup("self-copy");
+    let outcome = run_paste(&request(vec![link.join("photos")], &real, false, OnConflict::Replace), &Progress::default());
+    assert!(outcome.failures.is_empty(), "{}", outcome.text);
+    assert_eq!(names_in(&real), ["photos", "photos (2)"]);
+    assert_eq!(read(real.join("photos/a.txt")), "only copy");
+    assert_eq!(read(real.join("photos (2)/a.txt")), "only copy");
+}
+
+#[test]
+fn merging_leaves_alone_what_a_link_further_in_leads_back_to() {
+    // dst/photos/sub is a link to src/photos/sub: replacing the files "there"
+    // and then removing the originals would remove the only ones.
+    for cut in [false, true] {
+        let t = TempDir::new(if cut { "inner-move" } else { "inner-copy" });
+        let (src, dst) = (t.0.join("src/photos"), t.0.join("dst/photos"));
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("sub/a.txt"), "only copy").unwrap();
+        fs::write(src.join("b.txt"), "b").unwrap();
+        folder_link(&dst.join("sub"), &src.join("sub"));
+        let outcome = run_paste(&request(vec![src.clone()], &t.0.join("dst"), cut, OnConflict::Replace), &Progress::default());
+        assert_eq!(outcome.failures.len(), 1, "{}", outcome.text);
+        assert_eq!(read(src.join("sub/a.txt")), "only copy");
+        assert_eq!(read(dst.join("b.txt")), "b", "the rest still goes");
+    }
+}
+
+#[test]
+fn a_folder_cannot_go_inside_itself_through_a_link() {
+    let (_t, real, link) = linked_setup("inside");
+    for cut in [false, true] {
+        let outcome = run_paste(&request(vec![real.clone()], &link.join("photos"), cut, OnConflict::Ask), &Progress::default());
+        assert_eq!(outcome.failures.len(), 1, "{}", outcome.text);
+        assert_eq!(names_in(&real.join("photos")), ["a.txt"]);
+    }
+}
+
+#[test]
+fn a_file_is_never_replaced_by_a_link_to_itself() {
+    // Two names for one file, as a hard link gives. (A symbolic link acts
+    // the same but needs special rights to make.)
+    let t = TempDir::new("hardlink");
+    fs::create_dir_all(t.0.join("one")).unwrap();
+    fs::create_dir_all(t.0.join("two")).unwrap();
+    fs::write(t.0.join("one/f.txt"), "only copy").unwrap();
+    fs::hard_link(t.0.join("one/f.txt"), t.0.join("two/f.txt")).unwrap();
+    let outcome = run_paste(&request(vec![t.0.join("one/f.txt")], &t.0.join("two"), true, OnConflict::Replace), &Progress::default());
+    assert_eq!(outcome.failures.len(), 1, "{}", outcome.text);
+    assert_eq!(read(t.0.join("one/f.txt")), "only copy");
+    assert_eq!(read(t.0.join("two/f.txt")), "only copy");
+}
+
+#[test]
+fn a_copied_folder_link_is_counted_as_skipped() {
+    let (t, _real, link) = linked_setup("link-itself");
+    let dst = t.0.join("dst");
+    fs::create_dir(&dst).unwrap();
+    let outcome = run_paste(&request(vec![link], &dst, false, OnConflict::Ask), &Progress::default());
+    assert!(outcome.text.starts_with("Copied 0 item(s), skipped 1"), "{}", outcome.text);
+    assert!(outcome.undo.is_none());
+}
+
+// ---- a file has its name only once it is whole --------------------------
+
+#[test]
+fn a_file_being_copied_has_a_temporary_name_until_it_is_whole() {
+    let t = TempDir::new("temp-name");
+    let (src, dst) = (t.0.join("big.bin"), t.0.join("dst"));
+    fs::create_dir(&dst).unwrap();
+    fs::write(&src, vec![7u8; 24 << 20]).unwrap();
+    let progress = Arc::new(Progress::default());
+    progress.paused.store(true, Relaxed);
+    let copying = {
+        let (progress, req) = (progress.clone(), request(vec![src], &dst, false, OnConflict::Ask));
+        thread::spawn(move || {
+            // Past the pause before the item, so that it stops inside the file.
+            let mut run = Run::new(&progress, false);
+            copy_file_safely(&req.sources[0], &req.dest_dir.join("big.bin"), false, &mut run)
+        })
+    };
+    let part = (0..500).find_map(|_| {
+        thread::sleep(Duration::from_millis(10));
+        names_in(&dst).pop()
+    });
+    let part = part.expect("the copy never began");
+    assert!(is_being_written(&part), "a half-written file is called {part}");
+    progress.paused.store(false, Relaxed);
+    copying.join().unwrap().unwrap();
+    assert_eq!(names_in(&dst), ["big.bin"]);
+    assert_eq!(fs::metadata(dst.join("big.bin")).unwrap().len(), 24 << 20);
+}
+
+#[test]
+fn a_file_that_turns_up_during_the_copy_is_not_overwritten() {
+    let t = TempDir::new("turns-up");
+    fs::write(t.0.join("src.txt"), "copy").unwrap();
+    fs::write(t.0.join("dst.txt"), "someone else's").unwrap();
+    let progress = Progress::default();
+    let mut run = Run::new(&progress, false);
+    // `replacing` false: the name was free when the copy began.
+    let result = copy_file_safely(&t.0.join("src.txt"), &t.0.join("dst.txt"), false, &mut run);
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(names_in(&t.0), ["dst.txt", "src.txt"]);
+    assert_eq!(read(t.0.join("dst.txt")), "someone else's");
+}
+
+#[test]
+fn only_our_own_unfinished_files_are_left_out_of_lists() {
+    let ours = temp_beside(Path::new(r"C:\x\a.txt"));
+    assert!(is_being_written(&ours.file_name().unwrap().to_string_lossy()));
+    assert!(!is_being_written(&format!("~qs-{}-0.tmp", std::process::id() + 1)), "left by another run: show it");
+    assert!(!is_being_written("~qs-notes.txt"));
+    assert!(!is_being_written("a.txt"));
+}

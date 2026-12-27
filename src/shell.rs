@@ -21,7 +21,10 @@ use windows::{
             GetDIBits, GetObjectW, HBITMAP,
         },
         System::{
-            Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize, IDataObject},
+            Com::{
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IDataObject,
+                IPersistFile, STGM_READ,
+            },
             Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE},
             Threading::GetCurrentThreadId,
         },
@@ -135,6 +138,24 @@ pub fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
         windows::Win32::System::Com::CoTaskMemFree(Some(text.0 as *const c_void));
         Some(path).filter(|path| path.is_absolute())
     }
+}
+
+/// What a shortcut (.lnk) points to. `None` for one that points to
+/// something other than a file or folder, such as a page of the Settings app.
+pub fn shortcut_target(shortcut: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let _com = ComInit::new();
+    let wide = crate::win::wide(shortcut);
+    let mut target = [0u16; 1024];
+    // SAFETY: the strings outlive the calls, and both interfaces are let go
+    // of before `_com` is.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        link.cast::<IPersistFile>().ok()?.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+        link.GetPath(&mut target, std::ptr::null_mut(), 0).ok()?;
+    }
+    let len = target.iter().position(|&u| u == 0)?;
+    (len > 0).then(|| PathBuf::from(std::ffi::OsString::from_wide(&target[..len])))
 }
 
 // ---- the full Windows right-click menu --------------------------------

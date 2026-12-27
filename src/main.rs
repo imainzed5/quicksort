@@ -17,6 +17,7 @@ mod dialogs;
 mod frame;
 mod home;
 mod fsops;
+mod handoff;
 mod icons;
 mod input;
 mod list;
@@ -51,6 +52,12 @@ use settings::{SavedTab, Settings, TabView};
 use transfer::{Failure, OnConflict, PasteRequest, Progress, Work};
 
 fn main() -> eframe::Result {
+    let path = handoff::path_given(std::env::args_os().skip(1));
+    let first = match handoff::start(path.as_deref()) {
+        handoff::Start::HandedOver => return Ok(()),
+        handoff::Start::First => true,
+        handoff::Start::Extra => false,
+    };
     // The one thing read before the window exists: its size has to be known.
     let saved = Settings::load();
     let options = eframe::NativeOptions {
@@ -64,7 +71,7 @@ fn main() -> eframe::Result {
             .with_icon(egui::IconData::default()),
         ..Default::default()
     };
-    eframe::run_native("QuickSort", options, Box::new(move |cc| Ok(Box::new(App::new(cc, saved)))))
+    eframe::run_native("QuickSort", options, Box::new(move |cc| Ok(Box::new(App::new(cc, saved, path, first)))))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -453,6 +460,18 @@ const SORT_PAUSE: Duration = Duration::from_millis(150);
 /// A refresh shorter than this goes unmentioned in the status bar.
 const QUIET_REFRESH: Duration = Duration::from_millis(500);
 
+/// Closing the window while something is still being copied.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Closing {
+    No,
+    /// The user is being asked whether to stop it.
+    Asked,
+    /// It is being stopped (or is about to finish); then the window closes.
+    Stopping,
+    /// Close without waiting any longer.
+    Now,
+}
+
 struct App {
     /// The tab in the pane being worked in. Normally that is the left pane's
     /// active tab; `tabs[active]` is only a placeholder while it is here (see
@@ -492,6 +511,7 @@ struct App {
     /// Copies and moves queued or in flight, drawn as progress bars.
     jobs: Vec<Job>,
     next_job_id: u64,
+    closing: Closing,
     queue: transfer::Queue,
     /// Pastes waiting for an answer about name clashes, asked one at a time.
     conflicts: VecDeque<Conflict>,
@@ -577,6 +597,9 @@ struct App {
     /// The settings as last written, and when they were last compared.
     saved_text: String,
     saved_at: Instant,
+    /// Whether to save them at all. A second window (see `handoff`) doesn't,
+    /// or the last one closed would undo what the other one had saved.
+    keeps_settings: bool,
 
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
@@ -630,7 +653,7 @@ fn nest_rows(
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, saved: Settings) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, saved: Settings, mut startup_path: Option<PathBuf>, first: bool) -> Self {
         let ctx = &cc.egui_ctx;
         let (tx, rx) = mpsc::channel();
         let home = std::env::var_os("USERPROFILE")
@@ -664,7 +687,6 @@ impl App {
         let mut active = saved.active_tab.min(tabs.len() - 1);
         // A path on the command line opens in a tab of its own. What it is
         // (a folder, a file, nothing) is found out by a worker.
-        let mut startup_path = std::env::args_os().nth(1).map(PathBuf::from);
         if let Some(path) = &startup_path {
             match tabs.iter().position(|tab| tab.folder().as_ref() == Some(path)) {
                 // Already open from last time: show that tab, don't add a twin.
@@ -707,6 +729,7 @@ impl App {
             busy_ops: 0,
             jobs: Vec::new(),
             next_job_id: 0,
+            closing: Closing::No,
             queue: transfer::start_queue(tx.clone(), ctx.clone()),
             conflicts: VecDeque::new(),
             clipboard_move: None,
@@ -755,9 +778,13 @@ impl App {
             zoom: saved.zoom,
             saved_text: saved.to_text(),
             saved_at: Instant::now(),
+            keeps_settings: first,
             tx,
             rx,
         };
+        if first {
+            handoff::listen(app.tx.clone(), ctx.clone());
+        }
         watch::spawn_watcher(app.watched.clone(), app.tx.clone(), ctx.clone());
         fsops::spawn_drive_scan(app.tx.clone(), ctx.clone());
         app.show_tab(ctx);
@@ -805,9 +832,9 @@ impl App {
     /// a crash loses next to nothing and the window never waits for the disk.
     fn keep_settings(&mut self, ctx: &egui::Context) {
         self.zoom = ctx.zoom_factor();
-        let (rect, maximized, minimized, closing) = ctx.input(|i| {
+        let (rect, maximized, minimized) = ctx.input(|i| {
             let v = i.viewport();
-            (v.inner_rect, v.maximized.unwrap_or(false), v.minimized.unwrap_or(false), v.close_requested())
+            (v.inner_rect, v.maximized.unwrap_or(false), v.minimized.unwrap_or(false))
         });
         self.maximized = maximized;
         if let Some(rect) = rect
@@ -823,9 +850,7 @@ impl App {
             let caption = frame::removed_top_pixels() as f32 / scale;
             self.window_size = [rect.width() * self.zoom, rect.height() * self.zoom - caption];
         }
-        if closing {
-            self.snapshot().save_now();
-        } else if self.saved_at.elapsed() > Duration::from_secs(2) {
+        if self.keeps_settings && self.saved_at.elapsed() > Duration::from_secs(2) {
             self.saved_at = Instant::now();
             let text = self.snapshot().to_text();
             if text != self.saved_text
@@ -834,6 +859,55 @@ impl App {
                 static SAVES: AtomicU64 = AtomicU64::new(0);
                 settings::write_in_background(file, text.clone(), &SAVES);
                 self.saved_text = text;
+            }
+        }
+    }
+
+    // ---- closing -----------------------------------------------------------
+
+    /// The window was told to close, or is waiting to: not in the middle of
+    /// a copy without asking.
+    fn watch_closing(&mut self, ctx: &egui::Context) {
+        if ctx.current_pass_index() > 0 {
+            return; // The same frame drawn over: decided already.
+        }
+        let busy = !self.jobs.is_empty() || self.busy_ops > 0;
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if busy && self.closing != Closing::Now {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if self.closing == Closing::No {
+                    // Deletes and renames are over in a moment, and can't be
+                    // stopped half-way: those are only waited for.
+                    self.closing = if self.jobs.is_empty() { Closing::Stopping } else { Closing::Asked };
+                }
+                // Closed from the taskbar, the question would go unseen.
+                win::bring_to_front(self.hwnd);
+                return;
+            }
+            if self.keeps_settings {
+                if !handoff::may_close() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.closing = Closing::No;
+                    return;
+                }
+                // Closing for good. Saved first: another start of the app
+                // takes over from here, and reads the settings.
+                self.snapshot().save_now();
+                handoff::let_go();
+            }
+            return;
+        }
+        handoff::seen();
+        if !busy {
+            match self.closing {
+                Closing::No | Closing::Now => {}
+                // Something went wrong at the last moment: that is worth
+                // seeing, so the window stays.
+                _ if self.report.is_some() => self.closing = Closing::No,
+                Closing::Asked | Closing::Stopping => {
+                    self.closing = Closing::Now;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
         }
     }
@@ -1366,11 +1440,45 @@ impl App {
                     self.tab.reselect = vec![path];
                 }
             }
-            PathKind::File => fsops::spawn_open(path, self.tx.clone(), ctx.clone()),
+            PathKind::File => fsops::spawn_open(path, self.tab.id, self.tx.clone(), ctx.clone()),
             PathKind::Missing => self.status = format!("Not found: {}", path.display()),
         }
         if self.tab.path_edit != self.location_text() && !self.tab.loading {
             self.tab.path_edit = self.location_text();
+        }
+    }
+
+    /// Show a path handed over by another start of the app: in the tab that
+    /// has the folder open, or else in a new one. A file is selected in its
+    /// folder, and never opened (see `handoff`).
+    fn show_path(&mut self, path: PathBuf, kind: PathKind, ctx: &egui::Context) {
+        let (folder, item) = match kind {
+            PathKind::Folder => (path, None),
+            PathKind::File => match path.parent() {
+                Some(parent) => (parent.to_path_buf(), Some(path)),
+                None => return,
+            },
+            PathKind::Missing => {
+                self.status = format!("Not found: {}", path.display());
+                return;
+            }
+        };
+        // Tabs belong to the left pane.
+        self.focus_right = false;
+        let shows = |tab: &Tab| tab.search.is_none() && tab.folder().is_some_and(|f| transfer::same_path(&f, &folder));
+        let open = (0..self.tabs.len()).find(|&i| shows(if i == self.active { &self.tab } else { &self.tabs[i] }));
+        match open {
+            Some(i) => self.switch_tab(i, ctx),
+            None => self.new_tab(Place::Folder(folder), ctx),
+        }
+        if let Some(item) = item {
+            self.tab.filter.clear();
+            self.tab.selected.clear();
+            self.tab.reselect = vec![item];
+            if open.is_some() {
+                // It may be newer than the list on screen.
+                self.soft_reload(ctx);
+            }
         }
     }
 
@@ -1513,7 +1621,12 @@ impl App {
         let entries = &self.tab.entries;
         let mut missing = Vec::new();
         for path in wanted {
-            match entries.iter().position(|e| e.path == path) {
+            // One given on the command line may have other capitals.
+            let found = entries
+                .iter()
+                .position(|e| e.path == path)
+                .or_else(|| entries.iter().position(|e| single && transfer::same_path(&e.path, &path)));
+            match found {
                 Some(idx) => {
                     self.tab.selected.insert(idx);
                 }
@@ -1568,7 +1681,7 @@ impl App {
     /// once for those worked out recently, and by a worker for the rest.
     fn start_folder_sizes(&mut self, from: usize, ctx: &egui::Context) {
         let mut todo = Vec::new();
-        for (row, e) in self.tab.entries.iter_mut().enumerate().skip(from).filter(|(_, e)| e.is_dir) {
+        for (row, e) in self.tab.entries.iter_mut().enumerate().skip(from).filter(|(_, e)| e.is_dir && !e.is_link) {
             match self.size_cache.get(&e.path) {
                 Some((bytes, at)) => {
                     e.size = *bytes;
@@ -1728,6 +1841,7 @@ impl App {
                         self.in_pane(right, |app| app.resolved(path, kind, ctx));
                     }
                 }
+                Msg::Show(path, kind) => self.show_path(path, kind, ctx),
                 Msg::OpDone(text) => {
                     self.busy_ops = self.busy_ops.saturating_sub(1);
                     self.status = text;
@@ -1860,6 +1974,15 @@ impl eframe::App for App {
         }
     }
 
+    /// Runs before every frame, and unlike `ui` also while the window is
+    /// minimised: what must not wait until it is seen again goes here.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Results first, so a picture that has just arrived is uploaded and
+        // drawn in this same frame rather than waiting for the next one.
+        self.poll(ctx);
+        self.watch_closing(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.hwnd == 0 {
@@ -1869,6 +1992,9 @@ impl eframe::App for App {
             {
                 self.hwnd = window.hwnd.get();
                 win::set_window_icon(self.hwnd);
+                if self.keeps_settings {
+                    handoff::window_opened(self.hwnd);
+                }
                 if !self.native_frame {
                     frame::install(self.hwnd, &ctx);
                 }
@@ -1881,9 +2007,6 @@ impl eframe::App for App {
         }
         self.drop_zones.clear();
         self.caption = Caption::default();
-        // Results first, so a picture that has just arrived is uploaded and
-        // drawn in this same frame rather than waiting for the next one.
-        self.poll(&ctx);
         self.icons.begin_frame(&ctx);
 
         if self.pane2.is_none() {
@@ -1930,6 +2053,7 @@ impl eframe::App for App {
         self.confirm_delete_dialog(&ctx, &mut actions[focused]);
         self.batch_rename_window(&ctx, &mut actions[focused]);
         self.report_window(&ctx, &mut actions[focused]);
+        self.closing_dialog(&ctx, &mut actions[focused]);
 
         // Files dragged in from Explorer or another program land in the pane
         // they were dropped on.
@@ -2057,6 +2181,7 @@ mod tests {
             path,
             ext: String::new(),
             is_dir,
+            is_link: false,
             hidden: false,
             size: 0,
             modified: None,
