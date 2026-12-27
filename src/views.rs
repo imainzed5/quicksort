@@ -483,6 +483,7 @@ impl App {
             ui.close();
         }
         ui.separator();
+        self.file_manager_item(ui, actions);
         ui.checkbox(&mut self.auto_update, "Check for updates automatically")
             .on_hover_text("Once a day, look on GitHub for a new version and download it, ready to install");
         let (label, enabled, action) = match &self.update {

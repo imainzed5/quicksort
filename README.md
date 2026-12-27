@@ -22,6 +22,7 @@ QuickSort exists because Windows Explorer gets slow and stops responding. Its on
 - **A calm, Finder-like look** — a full-height sidebar, a toolbar with the folder name as its title, tabs, and a path bar and status line along the bottom. Segoe UI, Windows' own Fluent icons and your Windows accent colour, in light or dark.
 - **The app's own title bar** — the toolbar doubles as the title bar. Resizing from every edge, Snap Layouts on the maximise button, dragging by empty space and the window menu all still work. "Windows title bar" in the More menu brings back the standard one.
 - **One window** — starting QuickSort again, or opening a folder with it from another program, brings the open window to the front and shows the folder in a tab.
+- **Instead of Explorer, if you like** — tick "Open folders and Win+E here" in the More menu, and `Win+E` and the folders and drives you open on the desktop or from other programs open in QuickSort. Untick it to go back; uninstalling does that too. Only for a copy installed with the setup program.
 - **Updates itself** — once a day it looks on GitHub for a new version and downloads it in the background. A **Restart to update** button then appears in the toolbar; after the restart your tabs are back where they were. "Check for updates" in the More menu looks straight away, and the automatic check can be turned off there.
 
 **Getting around**
@@ -155,6 +156,7 @@ The workflow tests and builds QuickSort, makes the setup program with [Inno Setu
 - **Threading:** workers send results to the UI over a channel and request a repaint. Each listing carries a generation number, so a result for a folder you have already left is dropped.
 - **Drawing only what is needed:** only visible rows are built; column texts are written once when a folder is read; a folder still streaming in is re-sorted a few times a second rather than once per batch; icons and thumbnails live in a cache with a memory budget.
 - **One window:** the first copy holds a named mutex and listens on a hidden message window; a later one sends it its path (`WM_COPYDATA`) and ends. A path that arrives this way is only ever shown, never opened or run.
+- **Instead of Explorer:** a few entries for this user under `HKCU\Software\Classes` (`Directory`, `Drive` and the one for `Win+E`); nothing of Windows itself is changed. What another program had there is kept in `HKCU\Software\QuickSort` and put back.
 - **Windows integration:** the clipboard, copy engine, change notifications and network enumeration call Win32 directly; the shell menu, drag and drop, icons and thumbnails go through COM using the [`windows`](https://crates.io/crates/windows) crate.
 - **Updates:** the newest release's `update.txt` is fetched through WinHTTP and the download is checked against its SHA-256 with Windows' own CNG, so there are no networking or crypto libraries. An installed copy runs the new setup program silently. A portable copy renames its running executable aside (Windows allows that), puts the new one in its place, and deletes the old one at the next start.
 - **Look:** fonts come from the Windows font folder (Segoe UI, Segoe Fluent Icons, with egui's own fonts as a fallback), mapped into memory rather than read in, and the accent colour from the registry. Questions are centred cards with the default button in the accent. The title bar is the app's own: a small hook in front of the window's message handler removes the Windows caption but keeps the frame, so resizing and Snap behave as usual.
@@ -163,6 +165,7 @@ The workflow tests and builds QuickSort, makes the setup program with [Inno Setu
 | --- | --- |
 | `src/main.rs` | App state, tabs, the two panes, navigation, receiving worker results |
 | `src/actions.rs` | Everything the user can do, as values, and what each one does |
+| `src/filemanager.rs` | Opening folders and `Win+E` here instead of in Explorer, and giving them back |
 | `src/handoff.rs` | One window: a second start hands its path to the copy that is open |
 | `src/input.rs` | Keyboard and mouse-button shortcuts |
 | `src/views.rs` | Sidebar, toolbar, tab strip, path bar, status line, preview pane |
@@ -198,6 +201,7 @@ QuickSort is at an early stage (version 0.1.2).
 - Undo cannot bring back a file that was replaced or deleted permanently. Undoing a copy or a new item sends it to the Recycle Bin.
 - A folder link is not copied: it is left out, and the status line says so. What is inside a folder link opened up in the list refreshes with `F5`, not by itself.
 - After a crash or a power cut in the middle of a copy, a `~qs-….tmp` file can stay behind. It is safe to delete.
+- With QuickSort in place of Explorer, some programs' "Show in folder" still opens Explorer, because they ask for it by name. The desktop, the taskbar and the Open and Save windows are always Explorer's.
 - Zip only: other archive formats, and password-protected zips, are not supported.
 - There is no separate "This PC" page; drives are shown on Home and in the sidebar.
 - Video thumbnails appear only for formats Windows itself can preview.

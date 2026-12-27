@@ -14,6 +14,7 @@
 mod actions;
 mod archive;
 mod dialogs;
+mod filemanager;
 mod frame;
 mod home;
 mod fsops;
@@ -52,6 +53,10 @@ use settings::{SavedTab, Settings, TabView};
 use transfer::{Failure, OnConflict, PasteRequest, Progress, Work};
 
 fn main() -> eframe::Result {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == filemanager::GIVE_BACK) {
+        filemanager::give_back();
+        return Ok(());
+    }
     let path = handoff::path_given(std::env::args_os().skip(1));
     let first = match handoff::start(path.as_deref()) {
         handoff::Start::HandedOver => return Ok(()),
@@ -560,6 +565,10 @@ struct App {
     auto_update: bool,
     update_checked: i64,
     update: update::State,
+    /// Whether folders anywhere in Windows open here (`None` until looked
+    /// up), and whether the user is being asked about it.
+    file_manager: Option<filemanager::State>,
+    asking_file_manager: bool,
 
     /// The address bar is a text box right now rather than breadcrumbs.
     addr_editing: bool,
@@ -756,6 +765,8 @@ impl App {
             auto_update: saved.auto_update,
             update_checked: saved.update_checked,
             update: update::State::Idle,
+            file_manager: None,
+            asking_file_manager: false,
             addr_editing: false,
             addr_focus: false,
             suggest: Suggest::default(),
@@ -787,6 +798,7 @@ impl App {
         }
         watch::spawn_watcher(app.watched.clone(), app.tx.clone(), ctx.clone());
         fsops::spawn_drive_scan(app.tx.clone(), ctx.clone());
+        filemanager::spawn_look(app.tx.clone(), ctx.clone());
         app.show_tab(ctx);
         app.in_second_pane(|app| app.show_tab(ctx));
         if let Some(path) = app.startup_path.clone() {
@@ -1863,6 +1875,12 @@ impl App {
                     self.files_changed(ctx);
                 }
                 Msg::Status(text) => self.status = text,
+                Msg::FileManager(state, said) => {
+                    self.file_manager = Some(state);
+                    if let Some(said) = said {
+                        self.status = said;
+                    }
+                }
                 Msg::Update(event) => self.update_event(event, ctx),
                 Msg::Undoable(op) => self.push_undo(op),
                 Msg::Renamed(tab_id, result) => match result {
@@ -2053,6 +2071,7 @@ impl eframe::App for App {
         self.confirm_delete_dialog(&ctx, &mut actions[focused]);
         self.batch_rename_window(&ctx, &mut actions[focused]);
         self.report_window(&ctx, &mut actions[focused]);
+        self.file_manager_dialog(&ctx, &mut actions[focused]);
         self.closing_dialog(&ctx, &mut actions[focused]);
 
         // Files dragged in from Explorer or another program land in the pane

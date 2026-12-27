@@ -227,6 +227,11 @@ fn this_copy() -> ThisCopy {
     }
 }
 
+/// Whether this copy was put here by the setup program.
+pub fn is_installed() -> bool {
+    matches!(this_copy(), ThisCopy::Installed)
+}
+
 fn same_folder(a: &Path, b: &Path) -> bool {
     match (fs::canonicalize(a), fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,

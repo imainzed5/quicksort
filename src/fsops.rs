@@ -108,6 +108,9 @@ pub enum Msg {
     Network(Option<String>, Vec<String>),
     /// Text for the status bar; nothing changed on disk.
     Status(String),
+    /// Whether folders anywhere in Windows open in this app, and what to say
+    /// about it after a change (see `filemanager`).
+    FileManager(crate::filemanager::State, Option<String>),
     /// News from the update check (see `update`).
     Update(crate::update::Event),
     /// Something finished that Ctrl+Z can take back.

@@ -67,6 +67,11 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\quickso
 ; Also runs after a silent update, which is what starts the new version.
 Filename: "{app}\quicksort.exe"; Description: "{cm:LaunchProgram,QuickSort}"; Flags: nowait postinstall skipifdoesntexist
 
+[UninstallRun]
+; Before the program goes: folders that open in it go back to Explorer, or
+; they would not open at all (see src/filemanager.rs).
+Filename: "{app}\quicksort.exe"; Parameters: "--give-folders-back"; Flags: runhidden skipifdoesntexist; RunOnceId: "GiveFoldersBack"
+
 [UninstallDelete]
 ; Updates downloaded but not yet installed. Settings in %APPDATA%\QuickSort
 ; are kept, as is usual.

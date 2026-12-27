@@ -139,6 +139,12 @@ pub(crate) enum Action {
     StopAndClose,
     /// Close now, without waiting for them.
     CloseNow,
+    /// Ask before folders anywhere in Windows open here.
+    AskFileManager,
+    /// Have them open here, or give them back to Explorer.
+    SetFileManager(bool),
+    /// The answer to that question was no.
+    LeaveFileManager,
     /// Look for a new version now, from the menu.
     CheckForUpdates,
     /// Restart into the downloaded version (or open its download page).
@@ -355,6 +361,12 @@ impl App {
             Action::CloseNow => {
                 self.closing = Closing::Now;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Action::AskFileManager => self.asking_file_manager = true,
+            Action::LeaveFileManager => self.asking_file_manager = false,
+            Action::SetFileManager(on) => {
+                self.asking_file_manager = false;
+                crate::filemanager::spawn_set(on, self.tx.clone(), ctx.clone());
             }
             Action::CheckForUpdates => self.check_for_updates(true, ctx),
             Action::InstallUpdate => self.install_update(ctx),

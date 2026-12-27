@@ -93,6 +93,7 @@ impl App {
             || self.batch.is_some()
             || self.report.is_some()
             || self.closing != Closing::No
+            || self.asking_file_manager
             || self.trash.as_ref().is_some_and(|bin| bin.confirm.is_some());
         if ctx.text_edit_focused() || asking {
             self.typeahead.0.clear();

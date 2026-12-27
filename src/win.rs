@@ -725,6 +725,150 @@ pub fn accent_color() -> Option<u32> {
     (status == 0).then_some(((data & 0xff) << 16) | (data & 0xff00) | ((data >> 16) & 0xff))
 }
 
+/// A value from the registry, as it is there: its kind (1 = text, 2 = text
+/// with %NAMES% in it, ...) and its bytes, so it can be put back exactly.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegValue {
+    pub kind: u32,
+    pub data: Vec<u8>,
+}
+
+impl RegValue {
+    pub fn from_text(text: &str) -> Self {
+        Self { kind: 1, data: wide(text).iter().flat_map(|unit| unit.to_le_bytes()).collect() }
+    }
+
+    /// What it says, if it is text.
+    pub fn text(&self) -> Option<String> {
+        let units: Vec<u16> = self.data.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+        let text = String::from_utf16_lossy(&units);
+        matches!(self.kind, 1 | 2).then(|| text.trim_end_matches('\0').to_owned())
+    }
+}
+
+fn reg_result(error: windows::Win32::Foundation::WIN32_ERROR) -> std::io::Result<()> {
+    if error.0 == 0 { Ok(()) } else { Err(std::io::Error::from_raw_os_error(error.0 as i32)) }
+}
+
+/// Read a value of this user's part of the registry ("" is a key's own).
+pub fn reg_read(key: &str, name: &str) -> Option<RegValue> {
+    use windows::{Win32::System::Registry::*, core::PCWSTR};
+    let (key, name) = (wide(key), wide(name));
+    let (key, name) = (PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()));
+    let (mut kind, mut len) = (REG_VALUE_TYPE(0), 0u32);
+    // SAFETY: the names outlive the calls; the second one is given a buffer
+    // of the size the first one asked for, and says how much it used.
+    unsafe {
+        let flags = RRF_RT_ANY | RRF_NOEXPAND;
+        reg_result(RegGetValueW(HKEY_CURRENT_USER, key, name, flags, Some(&mut kind), None, Some(&mut len))).ok()?;
+        let mut data = vec![0u8; len as usize];
+        let into = Some(data.as_mut_ptr().cast());
+        reg_result(RegGetValueW(HKEY_CURRENT_USER, key, name, flags, Some(&mut kind), into, Some(&mut len))).ok()?;
+        data.truncate(len as usize);
+        Some(RegValue { kind: kind.0, data })
+    }
+}
+
+/// Write a value, making its key if need be.
+pub fn reg_write(key: &str, name: &str, value: &RegValue) -> std::io::Result<()> {
+    use windows::{Win32::System::Registry::*, core::PCWSTR};
+    let (key, name) = (wide(key), wide(name));
+    // SAFETY: the names and the bytes outlive the call.
+    reg_result(unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(name.as_ptr()),
+            value.kind,
+            Some(value.data.as_ptr().cast()),
+            value.data.len() as u32,
+        )
+    })
+}
+
+/// Take a value out. One that isn't there is fine.
+pub fn reg_delete_value(key: &str, name: &str) -> std::io::Result<()> {
+    use windows::{Win32::System::Registry::*, core::PCWSTR};
+    let (key, name) = (wide(key), wide(name));
+    // SAFETY: the names outlive the call.
+    match reg_result(unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr())) }) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        done => done,
+    }
+}
+
+/// How many keys and values are directly in a key; `None` if it isn't there.
+fn reg_count(key: &str) -> Option<(u32, u32)> {
+    use windows::{Win32::System::Registry::*, core::PCWSTR};
+    let key = wide(key);
+    let (mut open, mut keys, mut values) = (HKEY::default(), 0, 0);
+    // SAFETY: the name outlives the call, and the key opened is closed.
+    unsafe {
+        reg_result(RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), None, KEY_READ, &mut open)).ok()?;
+        let asked = RegQueryInfoKeyW(
+            open,
+            None,
+            None,
+            None,
+            Some(&mut keys),
+            None,
+            None,
+            Some(&mut values),
+            None,
+            None,
+            None,
+            None,
+        );
+        let _ = RegCloseKey(open);
+        reg_result(asked).ok()?;
+    }
+    Some((keys, values))
+}
+
+/// Delete `key` if there is nothing in it, then the one it was in, and so
+/// on, stopping below `top`.
+pub fn reg_prune(key: &str, top: &str) {
+    use windows::{Win32::System::Registry::*, core::PCWSTR};
+    let mut key = key;
+    while key.len() > top.len() && key.starts_with(top) {
+        match reg_count(key) {
+            Some((0, 0)) => {
+                let name = wide(key);
+                // SAFETY: the name outlives the call. A key with others in
+                // it is refused by Windows, should one appear meanwhile.
+                if unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(name.as_ptr())) }.0 != 0 {
+                    return;
+                }
+            }
+            Some(_) => return,
+            None => {} // Gone already: go on with the one it was in.
+        }
+        let Some((above, _)) = key.rsplit_once('\\') else { return };
+        key = above;
+    }
+}
+
+#[cfg(test)]
+pub fn reg_exists(key: &str) -> bool {
+    reg_count(key).is_some()
+}
+
+#[cfg(test)]
+pub fn reg_delete_tree(key: &str) {
+    use windows::{Win32::System::Registry::*, core::PCWSTR};
+    assert!(key.contains("QuickSort-test-"), "not a test's own key: {key}");
+    let key = wide(key);
+    // SAFETY: the name outlives the call.
+    let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr())) };
+}
+
+/// Tell Windows that what opens what has changed, so that it looks again.
+pub fn associations_changed() {
+    use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+    // SAFETY: this notice carries no data.
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+}
+
 /// The folder the setup program with this AppId installed into for this
 /// user, as it noted under Settings > Apps.
 pub fn installed_folder(app_id: &str) -> Option<PathBuf> {

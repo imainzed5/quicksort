@@ -184,6 +184,31 @@ impl App {
         }
     }
 
+    /// Before folders anywhere in Windows open in this app.
+    pub(crate) fn file_manager_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        if !self.asking_file_manager {
+            return;
+        }
+        let sheet = Sheet {
+            id: "file_manager",
+            symbol: glyph::FOLDER,
+            danger: false,
+            title: "Use QuickSort instead of Explorer?",
+            text: "Win+E, and folders and drives you open on the desktop or from other programs, open in \
+                   QuickSort. So does a folder you double-click in an Explorer window.\n\nThe desktop, the taskbar, \
+                   Control Panel and the Open and Save windows stay as they are. Untick it in the More menu to go \
+                   back.",
+            width: 420.0,
+            buttons: &[("Cancel", Tone::Plain, true), ("Use QuickSort", Tone::Primary, true)],
+            enter: Some(1),
+        };
+        match sheet.show(ctx, |_| {}) {
+            Answer::Button(1) => actions.push(Action::SetFileManager(true)),
+            Answer::Button(_) | Answer::Dismissed => actions.push(Action::LeaveFileManager),
+            Answer::None => {}
+        }
+    }
+
     /// The window was told to close while something was still being copied.
     pub(crate) fn closing_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         let asking = match self.closing {
